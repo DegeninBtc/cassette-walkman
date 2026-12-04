@@ -1,0 +1,3076 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>FORM TP-84 — Personal Cassette Player</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; user-select: none; -webkit-user-select: none; }
+  html, body {
+    width: 100%; height: 100%; overflow: hidden;
+    background: #eae7e0;
+    font-family: -apple-system, BlinkMacSystemFont, "Helvetica Neue", Helvetica, Arial, sans-serif;
+    color: #2b2926;
+  }
+  canvas {
+    display: block;
+    width: 100vw;
+    height: 100vh;
+    touch-action: none;
+    cursor: grab;
+  }
+  canvas.dragging { cursor: grabbing; }
+  canvas.pointer { cursor: pointer; }
+  canvas.knob { cursor: ew-resize; }
+
+  .hud {
+    position: fixed;
+    pointer-events: none;
+    font-size: 11px;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: rgba(43, 41, 38, 0.56);
+    line-height: 1.5;
+  }
+  .hud-tl {
+    top: 22px; left: 26px;
+    display: flex; align-items: center; gap: 10px;
+  }
+  .hud-dot {
+    width: 7px; height: 7px; border-radius: 50%;
+    background: #e85319;
+    display: inline-block;
+    flex-shrink: 0;
+  }
+  .hud-title {
+    font-weight: 600;
+    color: rgba(36, 34, 31, 0.84);
+    letter-spacing: 0.14em;
+  }
+  .hud-sub {
+    color: rgba(43, 41, 38, 0.48);
+  }
+  .hud-bl {
+    bottom: 20px; left: 26px;
+    display: flex; flex-wrap: wrap; gap: 14px;
+  }
+  .hud-br {
+    bottom: 20px; right: 26px;
+    text-align: right;
+    font-variant-numeric: tabular-nums;
+  }
+  .hud-pill {
+    display: inline-flex; align-items: center; gap: 5px;
+  }
+  .hud-k {
+    display: inline-block;
+    padding: 1px 5px;
+    border: 1px solid rgba(43, 41, 38, 0.22);
+    border-radius: 3px;
+    font-size: 10px;
+    color: rgba(43, 41, 38, 0.68);
+  }
+  #tooltip {
+    position: fixed;
+    pointer-events: none;
+    padding: 4px 8px;
+    border-radius: 3px;
+    background: rgba(28, 27, 25, 0.86);
+    color: #f3f0e8;
+    font-size: 10px;
+    letter-spacing: 0.12em;
+    text-transform: uppercase;
+    opacity: 0;
+    transform: translate(-50%, -135%);
+    transition: opacity 0.14s ease;
+    white-space: nowrap;
+  }
+  #tooltip.show { opacity: 1; }
+  #err {
+    position: fixed; inset: 0; display: none;
+    align-items: center; justify-content: center;
+    background: #eae7e0; color: #2b2926; padding: 32px;
+    font-size: 14px; text-align: center;
+  }
+</style>
+</head>
+<body>
+<canvas id="glcanvas"></canvas>
+
+<div class="hud hud-tl">
+  <span class="hud-dot"></span>
+  <span class="hud-title">FORM TP-84</span>
+  <span class="hud-sub">Stereo Cassette Player · 1984</span>
+</div>
+
+<div class="hud hud-bl">
+  <span class="hud-pill">Drag: Rotate</span>
+  <span class="hud-pill">Scroll: Zoom</span>
+  <span class="hud-pill">Click Keys / Drag Top Dial</span>
+  <span class="hud-pill"><span class="hud-k">Space</span> Play/Stop</span>
+  <span class="hud-pill"><span class="hud-k">E</span> Eject</span>
+</div>
+
+<div class="hud hud-br" id="statusReadout">STOP · VOL 72%</div>
+<div id="tooltip"></div>
+<div id="err"></div>
+
+<script>
+(() => {
+'use strict';
+
+const canvas = document.getElementById('glcanvas');
+const tooltipEl = document.getElementById('tooltip');
+const statusEl = document.getElementById('statusReadout');
+const errEl = document.getElementById('err');
+
+const gl = canvas.getContext('webgl2', {
+  antialias: true,
+  alpha: false,
+  depth: true,
+  stencil: false,
+  powerPreference: 'high-performance'
+});
+
+if (!gl) {
+  errEl.style.display = 'flex';
+  errEl.textContent = 'WebGL2 is required to view FORM TP-84.';
+  return;
+}
+
+const anisoExt = gl.getExtension('EXT_texture_filter_anisotropic') ||
+                 gl.getExtension('WEBKIT_EXT_texture_filter_anisotropic');
+const maxAniso = anisoExt ? Math.min(8, gl.getParameter(anisoExt.MAX_TEXTURE_MAX_ANISOTROPY_EXT)) : 1;
+
+// ============================================================================
+// Minimal Zero-Allocation-Friendly 3D Math (Column-Major Float32Array)
+// ============================================================================
+const M4 = {
+  create: () => {
+    const m = new Float32Array(16);
+    m[0] = m[5] = m[10] = m[15] = 1;
+    return m;
+  },
+  identity: (out) => {
+    out.fill(0);
+    out[0] = out[5] = out[10] = out[15] = 1;
+    return out;
+  },
+  copy: (out, a) => { out.set(a); return out; },
+  multiply: (out, a, b) => {
+    const a00=a[0],a01=a[1],a02=a[2],a03=a[3], a10=a[4],a11=a[5],a12=a[6],a13=a[7],
+          a20=a[8],a21=a[9],a22=a[10],a23=a[11], a30=a[12],a31=a[13],a32=a[14],a33=a[15];
+    let b0=b[0],b1=b[1],b2=b[2],b3=b[3];
+    out[0]=b0*a00+b1*a10+b2*a20+b3*a30; out[1]=b0*a01+b1*a11+b2*a21+b3*a31;
+    out[2]=b0*a02+b1*a12+b2*a22+b3*a32; out[3]=b0*a03+b1*a13+b2*a23+b3*a33;
+    b0=b[4];b1=b[5];b2=b[6];b3=b[7];
+    out[4]=b0*a00+b1*a10+b2*a20+b3*a30; out[5]=b0*a01+b1*a11+b2*a21+b3*a31;
+    out[6]=b0*a02+b1*a12+b2*a22+b3*a32; out[7]=b0*a03+b1*a13+b2*a23+b3*a33;
+    b0=b[8];b1=b[9];b2=b[10];b3=b[11];
+    out[8]=b0*a00+b1*a10+b2*a20+b3*a30; out[9]=b0*a01+b1*a11+b2*a21+b3*a31;
+    out[10]=b0*a02+b1*a12+b2*a22+b3*a32; out[11]=b0*a03+b1*a13+b2*a23+b3*a33;
+    b0=b[12];b1=b[13];b2=b[14];b3=b[15];
+    out[12]=b0*a00+b1*a10+b2*a20+b3*a30; out[13]=b0*a01+b1*a11+b2*a21+b3*a31;
+    out[14]=b0*a02+b1*a12+b2*a22+b3*a32; out[15]=b0*a03+b1*a13+b2*a23+b3*a33;
+    return out;
+  },
+  translate: (out, a, x, y, z) => {
+    if (out !== a) out.set(a);
+    out[12] = a[0]*x + a[4]*y + a[8]*z + a[12];
+    out[13] = a[1]*x + a[5]*y + a[9]*z + a[13];
+    out[14] = a[2]*x + a[6]*y + a[10]*z + a[14];
+    out[15] = a[3]*x + a[7]*y + a[11]*z + a[15];
+    return out;
+  },
+  scale: (out, a, x, y, z) => {
+    out[0]=a[0]*x; out[1]=a[1]*x; out[2]=a[2]*x; out[3]=a[3]*x;
+    out[4]=a[4]*y; out[5]=a[5]*y; out[6]=a[6]*y; out[7]=a[7]*y;
+    out[8]=a[8]*z; out[9]=a[9]*z; out[10]=a[10]*z; out[11]=a[11]*z;
+    out[12]=a[12]; out[13]=a[13]; out[14]=a[14]; out[15]=a[15];
+    return out;
+  },
+  rotateX: (out, a, rad) => {
+    const s = Math.sin(rad), c = Math.cos(rad);
+    const a10=a[4],a11=a[5],a12=a[6],a13=a[7], a20=a[8],a21=a[9],a22=a[10],a23=a[11];
+    if (out !== a) {
+      out[0]=a[0];out[1]=a[1];out[2]=a[2];out[3]=a[3];
+      out[12]=a[12];out[13]=a[13];out[14]=a[14];out[15]=a[15];
+    }
+    out[4]=a10*c+a20*s; out[5]=a11*c+a21*s; out[6]=a12*c+a22*s; out[7]=a13*c+a23*s;
+    out[8]=a20*c-a10*s; out[9]=a21*c-a11*s; out[10]=a22*c-a12*s; out[11]=a23*c-a13*s;
+    return out;
+  },
+  rotateY: (out, a, rad) => {
+    const s = Math.sin(rad), c = Math.cos(rad);
+    const a00=a[0],a01=a[1],a02=a[2],a03=a[3], a20=a[8],a21=a[9],a22=a[10],a23=a[11];
+    if (out !== a) {
+      out[4]=a[4];out[5]=a[5];out[6]=a[6];out[7]=a[7];
+      out[12]=a[12];out[13]=a[13];out[14]=a[14];out[15]=a[15];
+    }
+    out[0]=a00*c-a20*s; out[1]=a01*c-a21*s; out[2]=a02*c-a22*s; out[3]=a03*c-a23*s;
+    out[8]=a00*s+a20*c; out[9]=a01*s+a21*c; out[10]=a02*s+a22*c; out[11]=a03*s+a23*c;
+    return out;
+  },
+  rotateZ: (out, a, rad) => {
+    const s = Math.sin(rad), c = Math.cos(rad);
+    const a00=a[0],a01=a[1],a02=a[2],a03=a[3], a10=a[4],a11=a[5],a12=a[6],a13=a[7];
+    if (out !== a) {
+      out[8]=a[8];out[9]=a[9];out[10]=a[10];out[11]=a[11];
+      out[12]=a[12];out[13]=a[13];out[14]=a[14];out[15]=a[15];
+    }
+    out[0]=a00*c+a10*s; out[1]=a01*c+a11*s; out[2]=a02*c+a12*s; out[3]=a03*c+a13*s;
+    out[4]=a10*c-a00*s; out[5]=a11*c-a01*s; out[6]=a12*c-a02*s; out[7]=a13*c-a03*s;
+    return out;
+  },
+  perspective: (out, fovy, aspect, near, far) => {
+    const f = 1.0 / Math.tan(fovy * 0.5);
+    const nf = 1.0 / (near - far);
+    out.fill(0);
+    out[0] = f / aspect;
+    out[5] = f;
+    out[10] = (far + near) * nf;
+    out[11] = -1;
+    out[14] = 2 * far * near * nf;
+    return out;
+  },
+  lookAt: (out, eye, center, up) => {
+    let zx = eye[0]-center[0], zy = eye[1]-center[1], zz = eye[2]-center[2];
+    let len = Math.hypot(zx, zy, zz) || 1;
+    zx /= len; zy /= len; zz /= len;
+    let xx = up[1]*zz - up[2]*zy, xy = up[2]*zx - up[0]*zz, xz = up[0]*zy - up[1]*zx;
+    len = Math.hypot(xx, xy, xz) || 1;
+    xx /= len; xy /= len; xz /= len;
+    const yx = zy*xz - zz*xy, yy = zz*xx - zx*xz, yz = zx*xy - zy*xx;
+    out[0]=xx; out[1]=yx; out[2]=zx; out[3]=0;
+    out[4]=xy; out[5]=yy; out[6]=zy; out[7]=0;
+    out[8]=xz; out[9]=yz; out[10]=zz; out[11]=0;
+    out[12]=-(xx*eye[0]+xy*eye[1]+xz*eye[2]);
+    out[13]=-(yx*eye[0]+yy*eye[1]+yz*eye[2]);
+    out[14]=-(zx*eye[0]+zy*eye[1]+zz*eye[2]);
+    out[15]=1;
+    return out;
+  },
+  invert: (out, a) => {
+    const a00=a[0],a01=a[1],a02=a[2],a03=a[3], a10=a[4],a11=a[5],a12=a[6],a13=a[7],
+          a20=a[8],a21=a[9],a22=a[10],a23=a[11], a30=a[12],a31=a[13],a32=a[14],a33=a[15];
+    const b00=a00*a11-a01*a10, b01=a00*a12-a02*a10, b02=a00*a13-a03*a10,
+          b03=a01*a12-a02*a11, b04=a01*a13-a03*a11, b05=a02*a13-a03*a12,
+          b06=a20*a31-a21*a30, b07=a20*a32-a22*a30, b08=a20*a33-a23*a30,
+          b09=a21*a32-a22*a31, b10=a21*a33-a23*a31, b11=a22*a33-a23*a32;
+    let det = b00*b11 - b01*b10 + b02*b09 + b03*b08 - b04*b07 + b05*b06;
+    if (!det) return null;
+    det = 1.0 / det;
+    out[0]=(a11*b11-a12*b10+a13*b09)*det; out[1]=(a02*b10-a01*b11-a03*b09)*det;
+    out[2]=(a31*b05-a32*b04+a33*b03)*det; out[3]=(a22*b04-a21*b05-a23*b03)*det;
+    out[4]=(a12*b08-a10*b11-a13*b07)*det; out[5]=(a00*b11-a02*b08+a03*b07)*det;
+    out[6]=(a32*b02-a30*b05-a33*b01)*det; out[7]=(a20*b05-a22*b02+a23*b01)*det;
+    out[8]=(a10*b10-a11*b08+a13*b06)*det; out[9]=(a01*b08-a00*b10-a03*b06)*det;
+    out[10]=(a30*b04-a31*b02+a33*b00)*det; out[11]=(a21*b02-a20*b04-a23*b00)*det;
+    out[12]=(a11*b07-a10*b09-a12*b06)*det; out[13]=(a00*b09-a01*b07+a02*b06)*det;
+    out[14]=(a31*b01-a30*b03-a32*b00)*det; out[15]=(a20*b03-a21*b01+a22*b00)*det;
+    return out;
+  },
+  normalMatrix3: (out9, m) => {
+    const a00=m[0],a01=m[1],a02=m[2], a10=m[4],a11=m[5],a12=m[6], a20=m[8],a21=m[9],a22=m[10];
+    const b01=a22*a11-a12*a21, b11=-a22*a10+a12*a20, b21=a21*a10-a11*a20;
+    let det = a00*b01 + a01*b11 + a02*b21;
+    if (!det) return out9;
+    det = 1.0 / det;
+    out9[0]=b01*det; out9[1]=(-a22*a01+a02*a21)*det; out9[2]=(a12*a01-a02*a11)*det;
+    out9[3]=b11*det; out9[4]=(a22*a00-a02*a20)*det; out9[5]=(-a12*a00+a02*a10)*det;
+    out9[6]=b21*det; out9[7]=(-a21*a00+a01*a20)*det; out9[8]=(a11*a00-a01*a10)*det;
+    return out9;
+  },
+  transformPoint: (m, p) => {
+    const w = m[3]*p[0] + m[7]*p[1] + m[11]*p[2] + m[15] || 1;
+    return [
+      (m[0]*p[0] + m[4]*p[1] + m[8]*p[2] + m[12]) / w,
+      (m[1]*p[0] + m[5]*p[1] + m[9]*p[2] + m[13]) / w,
+      (m[2]*p[0] + m[6]*p[1] + m[10]*p[2] + m[14]) / w
+    ];
+  },
+  transformDir: (m, d) => [
+    m[0]*d[0] + m[4]*d[1] + m[8]*d[2],
+    m[1]*d[0] + m[5]*d[1] + m[9]*d[2],
+    m[2]*d[0] + m[6]*d[1] + m[10]*d[2]
+  ]
+};
+
+const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+const lerp = (a, b, t) => a + (b - a) * t;
+
+// ============================================================================
+// WebGL2 Shader Utilities
+// ============================================================================
+function compileShader(type, src) {
+  const sh = gl.createShader(type);
+  gl.shaderSource(sh, src);
+  gl.compileShader(sh);
+  if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
+    const info = gl.getShaderInfoLog(sh);
+    console.error('Shader compile error:', info, '\n', src);
+    throw new Error(info);
+  }
+  return sh;
+}
+
+function createProgram(vsSrc, fsSrc) {
+  const vs = compileShader(gl.VERTEX_SHADER, vsSrc);
+  const fs = compileShader(gl.FRAGMENT_SHADER, fsSrc);
+  const prog = gl.createProgram();
+  gl.attachShader(prog, vs);
+  gl.attachShader(prog, fs);
+  gl.linkProgram(prog);
+  if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+    const info = gl.getProgramInfoLog(prog);
+    console.error('Program link error:', info);
+    throw new Error(info);
+  }
+  gl.deleteShader(vs);
+  gl.deleteShader(fs);
+  const uniforms = {};
+  const count = gl.getProgramParameter(prog, gl.ACTIVE_UNIFORMS);
+  for (let i = 0; i < count; i++) {
+    const u = gl.getActiveUniform(prog, i);
+    uniforms[u.name] = gl.getUniformLocation(prog, u.name);
+  }
+  return { prog, u: uniforms };
+}
+
+// ============================================================================
+// Shared Procedural Studio Environment Lighting GLSL Chunk
+// ============================================================================
+const STUDIO_ENV_GLSL = /* glsl */`
+const float PI = 3.14159265359;
+
+float hash31(vec3 p) {
+  p = fract(p * 0.1031);
+  p += dot(p, p.yzx + 33.33);
+  return fract((p.x + p.y) * p.z);
+}
+
+float noise3D(vec3 p) {
+  vec3 i = floor(p);
+  vec3 f = fract(p);
+  f = f * f * (3.0 - 2.0 * f);
+  return mix(
+    mix(mix(hash31(i + vec3(0,0,0)), hash31(i + vec3(1,0,0)), f.x),
+        mix(hash31(i + vec3(0,1,0)), hash31(i + vec3(1,1,0)), f.x), f.y),
+    mix(mix(hash31(i + vec3(0,0,1)), hash31(i + vec3(1,0,1)), f.x),
+        mix(hash31(i + vec3(0,1,1)), hash31(i + vec3(1,1,1)), f.x), f.y),
+    f.z
+  );
+}
+
+// Procedural studio softbox environment (zero HDRI files)
+vec3 evalStudioEnv(vec3 dir, float rough) {
+  vec3 d = normalize(dir);
+  float r = clamp(rough, 0.02, 1.0);
+  float blur = 0.03 + r * r * 0.55;
+
+  // Base studio cyclorama gradient (light warm drafting paper studio)
+  float up = d.y * 0.5 + 0.5;
+  vec3 floorBounce = vec3(0.60, 0.58, 0.54);
+  vec3 horizonCol  = vec3(0.76, 0.75, 0.72);
+  vec3 ceilingCol  = vec3(0.54, 0.56, 0.60);
+  vec3 env = mix(floorBounce, horizonCol, smoothstep(0.18, 0.52, up));
+  env = mix(env, ceilingCol, smoothstep(0.52, 0.92, up));
+
+  // Softbox 1: Large overhead-front-left key softbox (warm-neutral daylight)
+  {
+    vec3 boxDir = normalize(vec3(-0.32, 0.84, 0.44));
+    vec3 bx = normalize(cross(vec3(0.0, 0.0, 1.0), boxDir));
+    vec3 by = cross(boxDir, bx);
+    float facing = dot(d, boxDir);
+    if (facing > 0.0) {
+      vec2 uv = vec2(dot(d, bx), dot(d, by)) / max(facing, 0.25);
+      vec2 dist = abs(uv) - vec2(0.58, 0.34);
+      float boxSdf = length(max(dist, 0.0)) + min(max(dist.x, dist.y), 0.0);
+      float mask = smoothstep(blur, -blur * 0.4, boxSdf) * smoothstep(0.0, 0.35, facing);
+      float intensity = mix(3.4, 1.35, r);
+      env += vec3(1.03, 1.01, 0.98) * mask * intensity;
+    }
+  }
+
+  // Softbox 2: Tall right rim strip light (cool crisp studio highlight)
+  {
+    vec3 stripDir = normalize(vec3(0.84, 0.24, 0.48));
+    vec3 sx = normalize(cross(vec3(0.0, 1.0, 0.0), stripDir));
+    vec3 sy = cross(stripDir, sx);
+    float facing = dot(d, stripDir);
+    if (facing > 0.0) {
+      vec2 uv = vec2(dot(d, sx), dot(d, sy)) / max(facing, 0.25);
+      vec2 dist = abs(uv) - vec2(0.14, 0.66);
+      float sdf = length(max(dist, 0.0)) + min(max(dist.x, dist.y), 0.0);
+      float mask = smoothstep(blur, -blur * 0.35, sdf) * smoothstep(0.0, 0.3, facing);
+      float intensity = mix(3.0, 1.05, r);
+      env += vec3(0.95, 0.99, 1.06) * mask * intensity;
+    }
+  }
+
+  // Softbox 3: Subtle front-left fill card (soft warm bounce for bevels)
+  {
+    vec3 fillDir = normalize(vec3(-0.78, 0.14, 0.61));
+    vec3 fx = normalize(cross(vec3(0.0, 1.0, 0.0), fillDir));
+    vec3 fy = cross(fillDir, fx);
+    float facing = dot(d, fillDir);
+    if (facing > 0.0) {
+      vec2 uv = vec2(dot(d, fx), dot(d, fy)) / max(facing, 0.25);
+      vec2 dist = abs(uv) - vec2(0.32, 0.48);
+      float sdf = length(max(dist, 0.0)) + min(max(dist.x, dist.y), 0.0);
+      float mask = smoothstep(blur * 1.2, -blur * 0.4, sdf) * smoothstep(0.0, 0.3, facing);
+      env += vec3(1.04, 0.97, 0.90) * mask * mix(1.45, 0.72, r);
+    }
+  }
+
+  // Softbox 4: Back-top kicker light so rotating to the rear looks crisp
+  {
+    vec3 backDir = normalize(vec3(0.25, 0.62, -0.74));
+    float dp = dot(d, backDir);
+    float kicker = smoothstep(0.72 - r * 0.35, 0.96, dp);
+    env += vec3(0.98, 1.00, 1.04) * kicker * mix(2.0, 0.85, r);
+  }
+
+  // Dark studio negative-fill flag near horizon for realistic metallic contrast
+  float negFlag = smoothstep(0.30, -0.15, abs(d.y)) * smoothstep(0.45, 0.85, abs(d.x));
+  env *= mix(1.0, 0.72, negFlag * (1.0 - r * 0.65));
+
+  return env;
+}
+
+vec3 acesToneMap(vec3 x) {
+  const float a = 2.51, b = 0.03, c = 2.43, d = 0.59, e = 0.14;
+  return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);
+}
+`;
+
+// ============================================================================
+// 1. PBR Main Shader (Plastic, Brushed Metal, Translucent Acrylic, Magnetic Tape)
+// ============================================================================
+const PBR_VS = `#version 300 es
+precision highp float;
+
+layout(location=0) in vec3 a_pos;
+layout(location=1) in vec3 a_norm;
+layout(location=2) in vec2 a_uv;
+layout(location=3) in vec3 a_tan;
+
+uniform mat4 u_model;
+uniform mat4 u_viewProj;
+uniform mat3 u_normalMat;
+uniform float u_tapeInnerR;
+uniform float u_tapeOuterR;
+uniform float u_isTapeRoll;
+
+out vec3 v_worldPos;
+out vec3 v_localPos;
+out vec3 v_normal;
+out vec3 v_tangent;
+out vec2 v_uv;
+
+void main() {
+  vec3 pos = a_pos;
+  // Dynamic radial scaling for tape rolls (encoded with radial unit dir in xy and t in uv.x)
+  if (u_isTapeRoll > 0.5) {
+    float r = mix(u_tapeInnerR, u_tapeOuterR, a_uv.x);
+    float curLen = length(pos.xy);
+    if (curLen > 1e-5) {
+      pos.xy = (pos.xy / curLen) * r;
+    }
+  }
+  vec4 wp = u_model * vec4(pos, 1.0);
+  v_worldPos = wp.xyz;
+  v_localPos = pos;
+  v_normal = normalize(u_normalMat * a_norm);
+  v_tangent = normalize(u_normalMat * a_tan);
+  v_uv = a_uv;
+  gl_Position = u_viewProj * wp;
+}
+`;
+
+const PBR_FS = `#version 300 es
+precision highp float;
+
+${STUDIO_ENV_GLSL}
+
+in vec3 v_worldPos;
+in vec3 v_localPos;
+in vec3 v_normal;
+in vec3 v_tangent;
+in vec2 v_uv;
+
+uniform vec3 u_camPos;
+uniform vec3 u_baseColor;
+uniform float u_metallic;
+uniform float u_roughness;
+uniform float u_alpha;
+uniform int u_matType; // 0: matte plastic, 1: brushed metal, 2: translucent cover, 3: magnetic tape, 4: dark rubber/interior
+uniform int u_useTex;
+uniform float u_hoverGlow;
+uniform float u_anisoRadial; // 1.0 for radial brushed cap, 0.0 for linear brushed
+uniform sampler2D u_tex;
+
+out vec4 fragColor;
+
+float D_GGX(float NdotH, float rough) {
+  float a = rough * rough;
+  float a2 = a * a;
+  float denom = NdotH * NdotH * (a2 - 1.0) + 1.0;
+  return a2 / max(PI * denom * denom, 1e-5);
+}
+
+float G_SchlickGGX(float NdotV, float rough) {
+  float r = rough + 1.0;
+  float k = (r * r) / 8.0;
+  return NdotV / max(NdotV * (1.0 - k) + k, 1e-5);
+}
+
+float G_Smith(float NdotV, float NdotL, float rough) {
+  return G_SchlickGGX(NdotV, rough) * G_SchlickGGX(NdotL, rough);
+}
+
+vec3 F_Schlick(float cosTheta, vec3 F0) {
+  return F0 + (1.0 - F0) * pow(clamp(1.0 - cosTheta, 0.0, 1.0), 5.0);
+}
+
+vec3 evalDirectLight(vec3 N, vec3 V, vec3 L, vec3 lightCol, vec3 albedo, float metallic, float rough, vec3 F0) {
+  vec3 H = normalize(V + L);
+  float NdotL = max(dot(N, L), 0.0);
+  float NdotV = max(dot(N, V), 0.001);
+  float NdotH = max(dot(N, H), 0.0);
+  float HdotV = max(dot(H, V), 0.0);
+  if (NdotL <= 0.0) return vec3(0.0);
+
+  float D = D_GGX(NdotH, rough);
+  float G = G_Smith(NdotV, NdotL, rough);
+  vec3 F = F_Schlick(HdotV, F0);
+
+  vec3 spec = (D * G * F) / max(4.0 * NdotV * NdotL, 1e-4);
+  vec3 kD = (1.0 - F) * (1.0 - metallic);
+  vec3 diff = kD * albedo / PI;
+  return (diff + spec) * lightCol * NdotL;
+}
+
+void main() {
+  vec3 N = normalize(v_normal);
+  if (!gl_FrontFacing) N = -N;
+  vec3 T = normalize(v_tangent - N * dot(v_tangent, N));
+  vec3 B = normalize(cross(N, T));
+  vec3 V = normalize(u_camPos - v_worldPos);
+
+  vec3 albedo = u_baseColor;
+  float metallic = u_metallic;
+  float rough = u_roughness;
+  float alpha = u_alpha;
+  float ao = 1.0;
+
+  // Silkscreen / Cassette Label Texture Overlay
+  if (u_useTex == 1) {
+    vec4 tex = texture(u_tex, v_uv);
+    if (tex.a > 0.005) {
+      vec3 inkLin = pow(tex.rgb, vec3(2.2));
+      albedo = mix(albedo, inkLin, tex.a);
+      // Silkscreen ink is slightly satin compared to bead-blasted matte plastic
+      rough = mix(rough, 0.34, tex.a * 0.7);
+    }
+  } else if (u_useTex == 2) {
+    // Full opaque label texture (cassette sticker)
+    vec4 tex = texture(u_tex, v_uv);
+    albedo = pow(tex.rgb, vec3(2.2));
+    rough = 0.56;
+  }
+
+  // Material-specific procedural micro-surface detail
+  if (u_matType == 0) {
+    // Matte bead-blasted ABS plastic micro-grain
+    float g1 = noise3D(v_localPos * 95.0);
+    float g2 = noise3D(v_localPos * 190.0 + 13.7);
+    float grain = (g1 * 0.65 + g2 * 0.35) - 0.5;
+    vec3 bump = (T * (noise3D(v_localPos * 130.0 + vec3(4.1,0,0)) - 0.5)
+               + B * (noise3D(v_localPos * 130.0 + vec3(0,7.3,0)) - 0.5));
+    N = normalize(N + bump * 0.028);
+    rough = clamp(rough + grain * 0.055, 0.25, 0.85);
+    // Subtle cavity darkening near bottom ground contact
+    ao *= smoothstep(-1.32, -1.05, v_worldPos.y) * 0.14 + 0.86;
+  } else if (u_matType == 1) {
+    // Brushed aluminum metal with fine anisotropic micro-scratches
+    float streak;
+    vec3 brushDir;
+    if (u_anisoRadial > 0.5) {
+      float r = length(v_localPos.xz);
+      float ang = atan(v_localPos.z, v_localPos.x);
+      streak = sin(r * 460.0 + noise3D(vec3(r * 160.0, ang * 2.0, 1.0)) * 5.0) * 0.5 + 0.5;
+      float fine = noise3D(vec3(r * 340.0, sin(ang) * 4.0, cos(ang) * 4.0));
+      streak = mix(streak, fine, 0.55);
+      brushDir = normalize(cross(N, normalize(vec3(v_localPos.x, 0.0, v_localPos.z) + 1e-4)));
+    } else {
+      float coord = dot(v_localPos, vec3(1.0, 0.25, 0.7));
+      float crossCoord = dot(v_localPos, vec3(-0.3, 1.0, 0.2));
+      streak = noise3D(vec3(coord * 280.0, crossCoord * 14.0, 2.3));
+      float streak2 = noise3D(vec3(coord * 520.0, crossCoord * 22.0, 7.1));
+      streak = streak * 0.6 + streak2 * 0.4;
+      brushDir = T;
+    }
+    albedo *= 0.90 + 0.18 * streak;
+    rough = clamp(rough + (streak - 0.5) * 0.16, 0.11, 0.44);
+    // Anisotropic normal micro-tilt across brush grooves
+    vec3 across = normalize(cross(N, brushDir));
+    N = normalize(N + across * (streak - 0.5) * 0.11);
+  } else if (u_matType == 3) {
+    // Wound magnetic oxide tape: fine concentric spiral tracks
+    float r = length(v_localPos.xy);
+    float track = sin(r * 520.0) * 0.5 + 0.5;
+    float track2 = sin(r * 1150.0 + 1.3) * 0.5 + 0.5;
+    float radial = track * 0.65 + track2 * 0.35;
+    albedo *= 0.80 + 0.36 * radial;
+    rough = clamp(rough + (radial - 0.5) * 0.14, 0.18, 0.48);
+    vec2 radDir = r > 1e-4 ? v_localPos.xy / r : vec2(1.0, 0.0);
+    N = normalize(N + vec3(radDir * (radial - 0.5) * 0.16, 0.0));
+  } else if (u_matType == 4) {
+    // Dark matte chassis interior / cassette polymer
+    float g = noise3D(v_localPos * 120.0) - 0.5;
+    rough = clamp(rough + g * 0.06, 0.35, 0.88);
+  }
+
+  float NdotV = max(dot(N, V), 0.001);
+
+  // Translucent smoked polycarbonate / acrylic cassette door
+  if (u_matType == 2) {
+    vec3 R = reflect(-V, N);
+    float fresnel = 0.06 + 0.94 * pow(1.0 - NdotV, 3.6);
+    vec3 envRefl = evalStudioEnv(R, rough);
+
+    // Crisp direct specular hits + studio softbox diagonal sheen across flat acrylic pane
+    vec3 L1 = normalize(vec3(-0.35, 0.82, 0.50));
+    vec3 L2 = normalize(vec3(0.82, 0.25, 0.52));
+    vec3 H1 = normalize(V + L1);
+    vec3 H2 = normalize(V + L2);
+    float sp1 = pow(max(dot(N, H1), 0.0), 140.0) * 2.2;
+    float sp2 = pow(max(dot(N, H2), 0.0), 110.0) * 1.5;
+
+    // Subtle angled studio reflection band gliding with view angle across the glossy acrylic
+    float diag = dot(v_localPos.xy, normalize(vec2(0.76, 0.65))) + dot(V.xy, vec2(0.45, -0.35));
+    float sheenBand = smoothstep(0.32, 0.0, abs(diag - 0.14)) * 0.22
+                    + smoothstep(0.11, 0.0, abs(diag + 0.36)) * 0.14;
+
+    // Edge thickness & chamfer catchlight
+    float edgeHighlight = pow(1.0 - NdotV, 2.0) * 0.68;
+    // Subtle inner tint absorption (cool clear polycarbonate)
+    vec3 tint = albedo;
+    vec3 reflCol = envRefl * (0.34 + 1.35 * fresnel) + vec3(sp1 + sp2 + sheenBand) * vec3(1.0, 0.99, 0.98);
+    vec3 col = mix(tint * 0.42, reflCol, clamp(0.48 + fresnel * 0.52, 0.0, 1.0));
+    col += vec3(0.82, 0.89, 0.95) * edgeHighlight * 0.34;
+    col += vec3(0.08, 0.09, 0.10) * u_hoverGlow;
+
+    col = acesToneMap(col);
+    col = pow(col, vec3(1.0 / 2.2));
+    float outAlpha = clamp(alpha + fresnel * 0.64 + (sp1 + sp2) * 0.30 + sheenBand * 0.48, 0.14, 0.88);
+    fragColor = vec4(col, outAlpha);
+    return;
+  }
+
+  // Standard opaque Cook-Torrance PBR + Studio IBL
+  vec3 F0 = mix(vec3(0.04), albedo, metallic);
+
+  // Key, Fill, Rim studio lights
+  vec3 Lo = vec3(0.0);
+  Lo += evalDirectLight(N, V, normalize(vec3(-0.38, 0.80, 0.52)), vec3(1.65, 1.61, 1.54), albedo, metallic, rough, F0);
+  Lo += evalDirectLight(N, V, normalize(vec3(0.84, 0.28, 0.46)),  vec3(1.10, 1.13, 1.20), albedo, metallic, rough, F0);
+  Lo += evalDirectLight(N, V, normalize(vec3(-0.74, 0.15, 0.64)), vec3(0.55, 0.52, 0.49), albedo, metallic, rough, F0);
+  Lo += evalDirectLight(N, V, normalize(vec3(0.20, 0.55, -0.80)), vec3(0.75, 0.76, 0.80), albedo, metallic, rough, F0);
+
+  // Studio IBL diffuse + specular
+  vec3 R = reflect(-V, N);
+  // Slight stretched reflection sampling for brushed metal
+  vec3 envSpec = evalStudioEnv(R, rough);
+  if (u_matType == 1) {
+    vec3 R2 = reflect(-V, normalize(N + T * 0.08));
+    vec3 R3 = reflect(-V, normalize(N - T * 0.08));
+    envSpec = envSpec * 0.5 + (evalStudioEnv(R2, rough) + evalStudioEnv(R3, rough)) * 0.25;
+  }
+  vec3 envDiff = evalStudioEnv(N, 0.92);
+
+  vec3 F_ibl = F0 + (max(vec3(1.0 - rough), F0) - F0) * pow(1.0 - NdotV, 5.0);
+  vec3 kD_ibl = (1.0 - F_ibl) * (1.0 - metallic);
+
+  // Split-sum approximation for env BRDF
+  float envScale = mix(0.62, 0.96, metallic);
+  vec3 ambient = (kD_ibl * albedo * envDiff * 0.52 + F_ibl * envSpec * envScale) * ao;
+
+  vec3 color = ambient + Lo;
+
+  // Subtle interactive hover highlight
+  color += vec3(0.06, 0.055, 0.048) * u_hoverGlow;
+
+  // ACES Filmic Tone Map + Gamma
+  color = acesToneMap(color);
+  color = pow(color, vec3(1.0 / 2.2));
+  fragColor = vec4(color, alpha);
+}
+`;
+
+// ============================================================================
+// 2. SDF Monochrome Dot-Matrix Display Shader (GLSL ES 3.00)
+// ============================================================================
+const SCREEN_VS = `#version 300 es
+precision highp float;
+
+layout(location=0) in vec3 a_pos;
+layout(location=1) in vec3 a_norm;
+layout(location=2) in vec2 a_uv;
+
+uniform mat4 u_model;
+uniform mat4 u_viewProj;
+uniform mat3 u_normalMat;
+
+out vec2 v_uv;
+out vec3 v_worldPos;
+out vec3 v_normal;
+
+void main() {
+  vec4 wp = u_model * vec4(a_pos, 1.0);
+  v_worldPos = wp.xyz;
+  v_normal = normalize(u_normalMat * a_norm);
+  v_uv = a_uv;
+  gl_Position = u_viewProj * wp;
+}
+`;
+
+const SCREEN_FS = `#version 300 es
+precision highp float;
+
+${STUDIO_ENV_GLSL}
+
+in vec2 v_uv;
+in vec3 v_worldPos;
+in vec3 v_normal;
+
+uniform vec3 u_camPos;
+uniform float u_time;
+uniform float u_playTime;   // seconds
+uniform int u_track;        // 1..3
+uniform int u_mode;         // 0:STOP, 1:PLAY, 2:FF, 3:REW, 4:EJECT
+uniform float u_level;      // 0..1 audio level
+uniform float u_peak;       // 0..1 peak hold
+uniform float u_vol;        // 0..1 volume
+uniform float u_volFlash;   // 0..1 when dragging volume knob
+
+out vec4 fragColor;
+
+float sdBox(vec2 p, vec2 b) {
+  vec2 d = abs(p) - b;
+  return length(max(d, 0.0)) + min(max(d.x, d.y), 0.0);
+}
+
+float sdSegment(vec2 p, vec2 a, vec2 b) {
+  vec2 pa = p - a, ba = b - a;
+  float h = clamp(dot(pa, ba) / max(dot(ba, ba), 1e-6), 0.0, 1.0);
+  return length(pa - ba * h);
+}
+
+float sdTriRight(vec2 p, float r) {
+  // Right-pointing equilateral-ish play triangle centered at origin
+  vec2 a = vec2(-r * 0.72, -r * 0.85);
+  vec2 b = vec2( r * 0.92,  0.0);
+  vec2 c = vec2(-r * 0.72,  r * 0.85);
+  vec2 e0 = b - a, e1 = c - b, e2 = a - c;
+  vec2 v0 = p - a, v1 = p - b, v2 = p - c;
+  vec2 pq0 = v0 - e0 * clamp(dot(v0, e0) / dot(e0, e0), 0.0, 1.0);
+  vec2 pq1 = v1 - e1 * clamp(dot(v1, e1) / dot(e1, e1), 0.0, 1.0);
+  vec2 pq2 = v2 - e2 * clamp(dot(v2, e2) / dot(e2, e2), 0.0, 1.0);
+  float s = sign(e0.x * e2.y - e0.y * e2.x);
+  vec2 d = min(min(vec2(dot(pq0, pq0), s * (v0.x * e0.y - v0.y * e0.x)),
+                   vec2(dot(pq1, pq1), s * (v1.x * e1.y - v1.y * e1.x))),
+                   vec2(dot(pq2, pq2), s * (v2.x * e2.y - v2.y * e2.x)));
+  return -sqrt(d.x) * sign(d.y);
+}
+
+// Analytical 7-segment SDF digit (p in local space, digit size ~2.0 x 3.6)
+float sdDigit(vec2 p, int n) {
+  // Segment bitmask: bit0=top, 1=topL, 2=topR, 3=mid, 4=botL, 5=botR, 6=bot
+  int mask = 0;
+  if      (n == 0) mask = 119; // 1+2+4+16+32+64
+  else if (n == 1) mask = 36;  // 4+32
+  else if (n == 2) mask = 93;  // 1+4+8+16+64
+  else if (n == 3) mask = 109; // 1+4+8+32+64
+  else if (n == 4) mask = 46;  // 2+4+8+32
+  else if (n == 5) mask = 107; // 1+2+8+32+64
+  else if (n == 6) mask = 123; // 1+2+8+16+32+64
+  else if (n == 7) mask = 37;  // 1+4+32
+  else if (n == 8) mask = 127;
+  else if (n == 9) mask = 111; // 1+2+4+8+32+64
+
+  float d = 1e5;
+  float w = 0.86;
+  float h = 1.62;
+  float g = 0.14;
+  if ((mask & 1)  != 0) d = min(d, sdSegment(p, vec2(-w+g,  h), vec2( w-g,  h)));
+  if ((mask & 2)  != 0) d = min(d, sdSegment(p, vec2(-w,  h-g), vec2(-w,    g)));
+  if ((mask & 4)  != 0) d = min(d, sdSegment(p, vec2( w,  h-g), vec2( w,    g)));
+  if ((mask & 8)  != 0) d = min(d, sdSegment(p, vec2(-w+g, 0.0), vec2( w-g, 0.0)));
+  if ((mask & 16) != 0) d = min(d, sdSegment(p, vec2(-w,   -g), vec2(-w, -h+g)));
+  if ((mask & 32) != 0) d = min(d, sdSegment(p, vec2( w,   -g), vec2( w, -h+g)));
+  if ((mask & 64) != 0) d = min(d, sdSegment(p, vec2(-w+g, -h), vec2( w-g, -h)));
+  return d - 0.34;
+}
+
+// Analytical SDF letters T, R, K, V, O, L
+float sdLetterT(vec2 p) {
+  float d = sdSegment(p, vec2(-0.85, 1.6), vec2(0.85, 1.6));
+  d = min(d, sdSegment(p, vec2(0.0, 1.6), vec2(0.0, -1.6)));
+  return d - 0.34;
+}
+float sdLetterV(vec2 p) {
+  float d = sdSegment(p, vec2(-0.85, 1.6), vec2(0.0, -1.6));
+  d = min(d, sdSegment(p, vec2(0.85, 1.6), vec2(0.0, -1.6)));
+  return d - 0.34;
+}
+float sdLetterL(vec2 p) {
+  float d = sdSegment(p, vec2(-0.75, 1.6), vec2(-0.75, -1.6));
+  d = min(d, sdSegment(p, vec2(-0.75, -1.6), vec2(0.8, -1.6)));
+  return d - 0.34;
+}
+
+// Evaluate full screen SDF in pixel-grid space (x: 0..108, y: 0..22, bottom-left origin)
+vec2 evalScreenSDF(vec2 q) {
+  // Returns vec2(brightDist, dimDist)
+  float dBright = 1e5;
+  float dDim = 1e5;
+
+  // --- TOP ROW (y center = 15.2) ---
+  float ty = 15.2;
+
+  // 1. Transport Mode Icon at x = 8.0
+  vec2 ip = q - vec2(8.0, ty);
+  if (u_mode == 1) {
+    // PLAY triangle
+    dBright = min(dBright, sdTriRight(ip, 2.8));
+  } else if (u_mode == 0) {
+    // STOP square
+    dBright = min(dBright, sdBox(ip, vec2(2.1, 2.1)));
+  } else if (u_mode == 2) {
+    // FF double triangles
+    float f1 = sdTriRight(ip + vec2(1.5, 0.0), 2.1);
+    float f2 = sdTriRight(ip - vec2(2.1, 0.0), 2.1);
+    dBright = min(dBright, min(f1, f2));
+  } else if (u_mode == 3) {
+    // REW double left triangles
+    vec2 rp = vec2(-ip.x, ip.y);
+    float r1 = sdTriRight(rp + vec2(1.5, 0.0), 2.1);
+    float r2 = sdTriRight(rp - vec2(2.1, 0.0), 2.1);
+    dBright = min(dBright, min(r1, r2));
+  } else {
+    // EJECT icon (up triangle + bar)
+    vec2 ep = vec2(ip.y - 0.8, -ip.x);
+    float tri = sdTriRight(ep, 2.2);
+    float bar = sdBox(ip - vec2(0.0, -2.0), vec2(2.3, 0.55));
+    dBright = min(dBright, min(tri, bar));
+  }
+
+  // 2. Track number ("T 01") or Volume ("VL 72") when turning dial
+  float scale = 1.42;
+  if (u_volFlash > 0.05) {
+    int vp = int(clamp(floor(u_vol * 99.5), 0.0, 99.0));
+    int v1 = vp / 10;
+    int v0 = vp - v1 * 10;
+    dBright = min(dBright, sdLetterV((q - vec2(20.0, ty)) / scale) * scale);
+    dBright = min(dBright, sdLetterL((q - vec2(24.2, ty)) / scale) * scale);
+    dBright = min(dBright, sdDigit((q - vec2(30.5, ty)) / scale, v1) * scale);
+    dBright = min(dBright, sdDigit((q - vec2(35.2, ty)) / scale, v0) * scale);
+  } else {
+    int t1 = u_track / 10;
+    int t0 = u_track - t1 * 10;
+    dDim    = min(dDim,    sdLetterT((q - vec2(20.0, ty)) / scale) * scale);
+    dBright = min(dBright, sdDigit((q - vec2(25.2, ty)) / scale, t1) * scale);
+    dBright = min(dBright, sdDigit((q - vec2(29.8, ty)) / scale, t0) * scale);
+  }
+
+  // Subtle divider dot between Track and Time
+  dDim = min(dDim, length(q - vec2(50.0, ty)) - 0.55);
+
+  // 3. Playback Timer MM:SS (right-aligned)
+  int totalSec = max(0, int(floor(u_playTime)));
+  int mins = (totalSec / 60) % 100;
+  int secs = totalSec % 60;
+  int m1 = mins / 10, m0 = mins - m1 * 10;
+  int s1 = secs / 10, s0 = secs - s1 * 10;
+
+  dBright = min(dBright, sdDigit((q - vec2(74.5, ty)) / scale, m1) * scale);
+  dBright = min(dBright, sdDigit((q - vec2(79.5, ty)) / scale, m0) * scale);
+
+  // Blinking colon during playback
+  bool colonOn = (u_mode != 1) || (fract(u_time * 1.0) < 0.62);
+  if (colonOn) {
+    float c1 = length(q - vec2(84.0, ty + 1.15)) - 0.48;
+    float c2 = length(q - vec2(84.0, ty - 1.15)) - 0.48;
+    dBright = min(dBright, min(c1, c2));
+  }
+
+  dBright = min(dBright, sdDigit((q - vec2(88.5, ty)) / scale, s1) * scale);
+  dBright = min(dBright, sdDigit((q - vec2(93.5, ty)) / scale, s0) * scale);
+
+  // --- BOTTOM ROW: Segmented Level Meter Bar (y center = 5.4) ---
+  // 24 segments across x = 6.0 .. 101.0
+  float barY = 5.5;
+  float x0 = 6.5;
+  float stepX = 3.95;
+  float idxF = floor((q.x - x0 + stepX * 0.5) / stepX);
+  float idx = clamp(idxF, 0.0, 23.0);
+  float segCx = x0 + idx * stepX;
+  float segNorm = (idx + 0.5) / 24.0;
+  float dSeg = sdBox(q - vec2(segCx, barY), vec2(1.25, 2.05));
+
+  // Unlit dim track baseline for meter segments
+  dDim = min(dDim, dSeg);
+
+  // Active bouncing level or volume bar
+  float activeVal = (u_volFlash > 0.05) ? u_vol : u_level;
+  if (segNorm <= activeVal + 0.01) {
+    dBright = min(dBright, dSeg);
+  }
+  // Peak hold indicator segment
+  if (u_volFlash <= 0.05 && u_peak > 0.04) {
+    float peakIdx = floor(clamp(u_peak, 0.0, 0.999) * 24.0);
+    if (abs(idx - peakIdx) < 0.1) {
+      dBright = min(dBright, dSeg);
+    }
+  }
+
+  // Thin horizontal hairline separator between top info and bottom meter
+  float sep = sdBox(q - vec2(54.0, 9.8), vec2(48.5, 0.12));
+  dDim = min(dDim, sep);
+
+  return vec2(dBright, dDim);
+}
+
+void main() {
+  // Dot-matrix resolution: 108 x 22 monochrome pixels
+  vec2 gridRes = vec2(108.0, 22.0);
+  // Slight inner margin inside display frame
+  vec2 uv = v_uv;
+  vec2 q = uv * gridRes;
+
+  // Quantize to dot-matrix cell center for pixel-grid rendering
+  vec2 cellIdx = floor(q);
+  vec2 cellCenter = cellIdx + 0.5;
+  vec2 cellLocal = fract(q) - 0.5;
+
+  // Rounded dot-matrix pixel aperture mask
+  float dotMask = smoothstep(0.44, 0.28, max(abs(cellLocal.x), abs(cellLocal.y)));
+  // Also slight circular softening on corners
+  dotMask *= smoothstep(0.56, 0.36, length(cellLocal));
+
+  // Evaluate SDF at cell center for crisp dot-matrix pixel activation
+  vec2 cellD = evalScreenSDF(cellCenter);
+  float litBright = smoothstep(0.32, -0.18, cellD.x);
+  float litDim    = smoothstep(0.35, -0.15, cellD.y);
+
+  // Evaluate continuous SDF for subtle phosphor / backlight bloom glow
+  vec2 contD = evalScreenSDF(q);
+  float glowBright = exp(-max(contD.x, 0.0) * 0.48) * 0.36;
+  float glowWide   = exp(-max(contD.x, 0.0) * 0.16) * 0.11;
+
+  // Deep matte charcoal LCD/VFD substrate with faint unlit dot-matrix grid
+  vec3 bgCol = vec3(0.022, 0.028, 0.026);
+  vec3 unlitPixel = vec3(0.036, 0.046, 0.042);
+
+  // Monochrome pale-ivory / subtle VFD-mint phosphor color (classic Braun/TE monochrome)
+  vec3 phosphor = vec3(0.84, 0.96, 0.88);
+  vec3 phosphorDim = vec3(0.24, 0.31, 0.28);
+
+  // Vignette near glass bezel edges
+  vec2 vigUv = uv * 2.0 - 1.0;
+  float vig = 1.0 - dot(vigUv * vec2(0.32, 0.45), vigUv * vec2(0.32, 0.45));
+
+  vec3 col = mix(bgCol, unlitPixel, dotMask * 0.65);
+  col += phosphorDim * litDim * dotMask * 0.55;
+  col += phosphor * litBright * dotMask * 1.45;
+  col += phosphor * (glowBright + glowWide) * (0.45 + 0.55 * dotMask);
+  col *= clamp(vig, 0.55, 1.0);
+
+  // Subtle studio glass reflection over screen
+  vec3 N = normalize(v_normal);
+  vec3 V = normalize(u_camPos - v_worldPos);
+  vec3 R = reflect(-V, N);
+  float fres = 0.03 + 0.22 * pow(1.0 - max(dot(N, V), 0.0), 4.0);
+  vec3 glassRefl = evalStudioEnv(R, 0.06) * fres * 0.35;
+  col += glassRefl;
+
+  col = acesToneMap(col);
+  col = pow(col, vec3(1.0 / 2.2));
+  fragColor = vec4(col, 1.0);
+}
+`;
+
+// ============================================================================
+// 3. Light Design-Draft Backdrop Shader (Fine Drafting Grid + Paper Tone)
+// ============================================================================
+const BG_VS = `#version 300 es
+precision highp float;
+const vec2 POS[3] = vec2[3](vec2(-1.0,-1.0), vec2(3.0,-1.0), vec2(-1.0,3.0));
+out vec2 v_uv;
+void main() {
+  vec2 p = POS[gl_VertexID];
+  v_uv = p * 0.5 + 0.5;
+  gl_Position = vec4(p, 0.999, 1.0);
+}
+`;
+
+const BG_FS = `#version 300 es
+precision highp float;
+in vec2 v_uv;
+uniform vec2 u_res;
+out vec4 fragColor;
+
+void main() {
+  vec2 px = v_uv * u_res;
+  vec2 center = (v_uv - vec2(0.5, 0.54)) * vec2(u_res.x / max(u_res.y, 1.0), 1.0);
+  float dist = length(center);
+
+  // Warm Dieter Rams industrial-design drafting paper gradient
+  vec3 paperCenter = vec3(0.945, 0.935, 0.912);
+  vec3 paperEdge   = vec3(0.862, 0.850, 0.824);
+  vec3 col = mix(paperCenter, paperEdge, smoothstep(0.15, 1.15, dist));
+
+  // Fine architectural drafting sheet grid (minor 24px, major 120px)
+  vec2 gMinor = abs(fract(px / 24.0 - 0.5) - 0.5) * 24.0;
+  float lineMinor = 1.0 - smoothstep(0.0, 1.1, min(gMinor.x, gMinor.y));
+
+  vec2 gMajor = abs(fract(px / 120.0 - 0.5) - 0.5) * 120.0;
+  float lineMajor = 1.0 - smoothstep(0.0, 1.25, min(gMajor.x, gMajor.y));
+
+  vec3 gridCol = vec3(0.68, 0.66, 0.62);
+  col = mix(col, gridCol, lineMinor * 0.14);
+  col = mix(col, gridCol * 0.88, lineMajor * 0.22);
+
+  // Subtle dithering to prevent banding
+  float dither = (fract(sin(dot(px, vec2(12.9898, 78.233))) * 43758.5453) - 0.5) / 255.0;
+  fragColor = vec4(col + dither, 1.0);
+}
+`;
+
+// ============================================================================
+// 4. 3D Ground Plane Shader (Soft Contact Shadow + Perspective Drafting Grid)
+// ============================================================================
+const GROUND_VS = `#version 300 es
+precision highp float;
+layout(location=0) in vec3 a_pos;
+uniform mat4 u_viewProj;
+out vec3 v_worldPos;
+void main() {
+  v_worldPos = a_pos;
+  gl_Position = u_viewProj * vec4(a_pos, 1.0);
+}
+`;
+
+const GROUND_FS = `#version 300 es
+precision highp float;
+in vec3 v_worldPos;
+uniform float u_doorOpen;
+out vec4 fragColor;
+
+float sdRoundedBox2D(vec2 p, vec2 b, float r) {
+  vec2 q = abs(p) - b + r;
+  return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;
+}
+
+float gridLine(vec2 coord, float scale) {
+  vec2 p = coord / scale;
+  vec2 g = abs(fract(p - 0.5) - 0.5) / max(fwidth(p), vec2(1e-4));
+  float l = min(g.x, g.y);
+  return 1.0 - min(l, 1.0);
+}
+
+void main() {
+  vec2 xz = v_worldPos.xz;
+  float rad = length(xz);
+
+  // Fade ground plane gracefully into paper backdrop
+  float fade = 1.0 - smoothstep(2.8, 9.5, rad);
+  if (fade <= 0.002) discard;
+
+  // Perspective fine drafting grid on the ground plane
+  float minorG = gridLine(xz, 0.35);
+  float majorG = gridLine(xz, 1.40);
+
+  // Soft multi-layered analytical contact shadow beneath the Walkman
+  // Tight dark ambient occlusion directly under the chassis footprint (halfW=1.08, halfD=0.32)
+  float dFoot = sdRoundedBox2D(xz, vec2(1.06, 0.30), 0.12);
+  float aoTight = exp(-max(dFoot, 0.0) * 6.5) * 0.52;
+
+  // Soft studio key-light directional shadow (offset slightly back-right)
+  vec2 keyOff = xz - vec2(0.32, -0.34);
+  float dKey = sdRoundedBox2D(keyOff, vec2(1.12, 0.42), 0.18);
+  float shKey = exp(-max(dKey, 0.0) * 1.45) * 0.24;
+
+  // Broad soft studio penumbra underneath
+  float dSoft = sdRoundedBox2D(xz - vec2(0.08, -0.06), vec2(1.18, 0.44), 0.24);
+  float shBroad = exp(-max(dSoft, 0.0) * 0.85) * 0.15;
+
+  // Dynamic shadow lobe projecting forward when the cassette door springs open
+  vec2 doorOff = xz - vec2(0.0, 0.32 + u_doorOpen * 0.44);
+  float dDoor = sdRoundedBox2D(doorOff, vec2(0.84, 0.18 + u_doorOpen * 0.28), 0.14);
+  float shDoor = exp(-max(dDoor, 0.0) * 2.2) * 0.16 * u_doorOpen;
+
+  float shadow = clamp(aoTight + shKey + shBroad + shDoor, 0.0, 0.72);
+
+  // Compose transparent shadow + subtle 3D perspective drafting lines
+  vec3 shCol = vec3(0.18, 0.17, 0.155);
+  vec3 grCol = vec3(0.55, 0.53, 0.49);
+
+  float gridAlpha = (minorG * 0.09 + majorG * 0.17) * fade * (1.0 - shadow * 0.5);
+  float totalAlpha = clamp(shadow + gridAlpha, 0.0, 0.85);
+  vec3 outCol = mix(grCol, shCol, shadow / max(totalAlpha, 1e-4));
+
+  fragColor = vec4(outCol, totalAlpha);
+}
+`;
+
+const pbrProg = createProgram(PBR_VS, PBR_FS);
+const screenProg = createProgram(SCREEN_VS, SCREEN_FS);
+const bgProg = createProgram(BG_VS, BG_FS);
+const groundProg = createProgram(GROUND_VS, GROUND_FS);
+
+// ============================================================================
+// Procedural Mesh Builder (Pure JS Geometry Generation)
+// ============================================================================
+class MeshBuilder {
+  constructor() {
+    this.pos = [];
+    this.norm = [];
+    this.uv = [];
+    this.tan = [];
+    this.idx = [];
+  }
+  addVert(x, y, z, nx, ny, nz, u, v, tx = 1, ty = 0, tz = 0) {
+    const i = this.pos.length / 3;
+    this.pos.push(x, y, z);
+    this.norm.push(nx, ny, nz);
+    this.uv.push(u, v);
+    this.tan.push(tx, ty, tz);
+    return i;
+  }
+  addTri(a, b, c) {
+    this.idx.push(a, b, c);
+  }
+  addQuad(a, b, c, d) {
+    this.idx.push(a, b, c, a, c, d);
+  }
+  build() {
+    const vao = gl.createVertexArray();
+    gl.bindVertexArray(vao);
+
+    const makeBuf = (loc, data, size) => {
+      const buf = gl.createBuffer();
+      gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+      gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(data), gl.STATIC_DRAW);
+      gl.enableVertexAttribArray(loc);
+      gl.vertexAttribPointer(loc, size, gl.FLOAT, false, 0, 0);
+    };
+    makeBuf(0, this.pos, 3);
+    makeBuf(1, this.norm, 3);
+    makeBuf(2, this.uv, 2);
+    makeBuf(3, this.tan, 3);
+
+    const use32 = this.pos.length / 3 > 65535;
+    const ibo = gl.createBuffer();
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ibo);
+    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, use32 ? new Uint32Array(this.idx) : new Uint16Array(this.idx), gl.STATIC_DRAW);
+
+    gl.bindVertexArray(null);
+    return { vao, count: this.idx.length, type: use32 ? gl.UNSIGNED_INT : gl.UNSIGNED_SHORT };
+  }
+}
+
+// Helper: sample a rounded rectangle CCW with exact segment alignment across corners
+function sampleRoundedRect(cx, cy, hw, hh, r, cornerSegs = 6, edgeSegs = 3) {
+  r = Math.min(r, hw - 0.001, hh - 0.001);
+  const pts = [];
+  const corners = [
+    { x: cx + hw - r, y: cy + hh - r, a0: 0,           a1: Math.PI * 0.5 }, // TR
+    { x: cx - hw + r, y: cy + hh - r, a0: Math.PI*0.5, a1: Math.PI       }, // TL
+    { x: cx - hw + r, y: cy - hh + r, a0: Math.PI,     a1: Math.PI * 1.5 }, // BL
+    { x: cx + hw - r, y: cy - hh + r, a0: Math.PI*1.5, a1: Math.PI * 2.0 }  // BR
+  ];
+  for (let c = 0; c < 4; c++) {
+    const cr = corners[c];
+    for (let i = 0; i <= cornerSegs; i++) {
+      const a = lerp(cr.a0, cr.a1, i / cornerSegs);
+      const nx = Math.cos(a), ny = Math.sin(a);
+      pts.push({ x: cr.x + nx * r, y: cr.y + ny * r, nx, ny, side: c });
+    }
+    // Straight edge subdivisions to next corner
+    const next = corners[(c + 1) % 4];
+    const p0 = pts[pts.length - 1];
+    const aNext = next.a0;
+    const p1x = next.x + Math.cos(aNext) * r;
+    const p1y = next.y + Math.sin(aNext) * r;
+    const enx = (c === 0) ? 0 : (c === 1) ? -1 : (c === 2) ? 0 : 1;
+    const eny = (c === 0) ? 1 : (c === 1) ? 0 : (c === 2) ? -1 : 0;
+    for (let e = 1; e < edgeSegs; e++) {
+      const t = e / edgeSegs;
+      pts.push({ x: lerp(p0.x, p1x, t), y: lerp(p0.y, p1y, t), nx: enx, ny: eny, side: c + 4 });
+    }
+  }
+  return pts;
+}
+
+// Helper: beveled rounded rectangular solid (for buttons, bezels, door, cassette parts)
+function createBeveledRoundedBox(w, h, d, cornerR, bevelR, cornerSegs = 5, bevelSegs = 3) {
+  const mb = new MeshBuilder();
+  const hw = w * 0.5, hh = h * 0.5, hd = d * 0.5;
+  const br = Math.min(bevelR, hd * 0.45, cornerR * 0.9);
+
+  // Z-slices from front face (+hd) to back face (-hd)
+  const slices = [];
+  for (let i = 0; i <= bevelSegs; i++) {
+    const ang = (i / bevelSegs) * (Math.PI * 0.5);
+    const inset = br * (1.0 - Math.sin(ang));
+    const z = hd - br + br * Math.cos(ang);
+    const nz = Math.cos(ang), nr = Math.sin(ang);
+    slices.push({ inset, z, nz, nr });
+  }
+  for (let i = 0; i <= bevelSegs; i++) {
+    const ang = (i / bevelSegs) * (Math.PI * 0.5);
+    const inset = br * (1.0 - Math.cos(ang));
+    const z = -hd + br - br * Math.sin(ang);
+    const nz = -Math.sin(ang), nr = Math.cos(ang);
+    slices.push({ inset, z, nz, nr });
+  }
+
+  const rings = slices.map(s => {
+    const pts = sampleRoundedRect(0, 0, hw - s.inset, hh - s.inset, Math.max(0.004, cornerR - s.inset), cornerSegs, 2);
+    return pts.map(p => mb.addVert(
+      p.x, p.y, s.z,
+      p.nx * s.nr, p.ny * s.nr, s.nz,
+      (p.x + hw) / w, 1.0 - (p.y + hh) / h,
+      -p.ny, p.nx, 0
+    ));
+  });
+
+  const N = rings[0].length;
+  for (let s = 0; s < rings.length - 1; s++) {
+    for (let i = 0; i < N; i++) {
+      const ni = (i + 1) % N;
+      mb.addQuad(rings[s][i], rings[s + 1][i], rings[s + 1][ni], rings[s][ni]);
+    }
+  }
+
+  // Front cap (+Z)
+  const frontPts = sampleRoundedRect(0, 0, hw - br, hh - br, Math.max(0.004, cornerR - br), cornerSegs, 2);
+  const fc = mb.addVert(0, 0, hd, 0, 0, 1, 0.5, 0.5, 1, 0, 0);
+  const fRing = frontPts.map(p => mb.addVert(p.x, p.y, hd, 0, 0, 1, (p.x + hw) / w, 1.0 - (p.y + hh) / h, 1, 0, 0));
+  for (let i = 0; i < N; i++) mb.addTri(fc, fRing[i], fRing[(i + 1) % N]);
+
+  // Back cap (-Z)
+  const bc = mb.addVert(0, 0, -hd, 0, 0, -1, 0.5, 0.5, -1, 0, 0);
+  const bRing = frontPts.map(p => mb.addVert(p.x, p.y, -hd, 0, 0, -1, 1.0 - (p.x + hw) / w, 1.0 - (p.y + hh) / h, -1, 0, 0));
+  for (let i = 0; i < N; i++) mb.addTri(bc, bRing[(i + 1) % N], bRing[i]);
+
+  return mb.build();
+}
+
+// ============================================================================
+// Main Chassis Mesh: Chamfered Rounded Body with TRUE 3D Recessed Cassette Bay
+// & Seamless Atlas UVs (Front Silkscreen, Top Volume Scale, Back Plate)
+// ============================================================================
+function createWalkmanChassis() {
+  const mb = new MeshBuilder();
+  const W = 2.16, H = 2.52, D = 0.64;
+  const hw = W * 0.5, hh = H * 0.5, hd = D * 0.5;
+  const R = 0.14, br = 0.042;
+  const cornerSegs = 7, edgeSegs = 4;
+
+  // Cassette bay opening on front face (subtle Dieter Rams asymmetric grid leaving clean right legend column)
+  const bayCx = -0.04, bayCy = -0.37, bayHw = 0.80, bayHh = 0.57, bayR = 0.06;
+  const bayDepthZ = 0.02; // cavity floor Z
+
+  // Atlas UV helpers (single 1024 x 1536 silkscreen texture)
+  // Front: y in [0, 0.68], Top: y in [0.70, 0.83], Back: y in [0.85, 0.99], Blank: (0.005, 0.995)
+  const frontUV = (x, y) => [ (x + hw) / W, (1.0 - (y + hh) / H) * 0.68 ];
+  const topUV   = (x, z) => [ (x + hw) / W, 0.70 + ((z + hd) / D) * 0.13 ];
+  const backUV  = (x, y) => [ 1.0 - (x + hw) / W, 0.85 + (1.0 - (y + hh) / H) * 0.14 ];
+
+  // 1. Front annular face connecting outer beveled lip to inner cassette bay lip
+  const outerFront = sampleRoundedRect(0, 0, hw - br, hh - br, R - br, cornerSegs, edgeSegs);
+  const innerBay   = sampleRoundedRect(bayCx, bayCy, bayHw, bayHh, bayR, cornerSegs, edgeSegs);
+  const N = outerFront.length;
+
+  const outV = outerFront.map(p => {
+    const uv = frontUV(p.x, p.y);
+    return mb.addVert(p.x, p.y, hd, 0, 0, 1, uv[0], uv[1], 1, 0, 0);
+  });
+  const inV = innerBay.map(p => {
+    const uv = frontUV(p.x, p.y);
+    return mb.addVert(p.x, p.y, hd, 0, 0, 1, uv[0], uv[1], 1, 0, 0);
+  });
+  for (let i = 0; i < N; i++) {
+    const ni = (i + 1) % N;
+    mb.addQuad(inV[i], outV[i], outV[ni], inV[ni]);
+  }
+
+  // 2. Inner cassette bay chamfer & recessed walls down to z = bayDepthZ
+  const innerChamfer = sampleRoundedRect(bayCx, bayCy, bayHw - 0.014, bayHh - 0.014, bayR - 0.01, cornerSegs, edgeSegs);
+  const icTop = innerBay.map(p => mb.addVert(p.x, p.y, hd, -p.nx*0.65, -p.ny*0.65, 0.76, 0.005, 0.995, p.ny, -p.nx, 0));
+  const icBot = innerChamfer.map(p => mb.addVert(p.x, p.y, hd - 0.018, -p.nx*0.85, -p.ny*0.85, 0.52, 0.005, 0.995, p.ny, -p.nx, 0));
+  for (let i = 0; i < N; i++) {
+    const ni = (i + 1) % N;
+    mb.addQuad(icBot[i], icTop[i], icTop[ni], icBot[ni]);
+  }
+  const wTop = innerChamfer.map(p => mb.addVert(p.x, p.y, hd - 0.018, -p.nx, -p.ny, 0, 0.005, 0.995, 0, 0, -1));
+  const wBot = innerChamfer.map(p => mb.addVert(p.x, p.y, bayDepthZ, -p.nx, -p.ny, 0, 0.005, 0.995, 0, 0, -1));
+  for (let i = 0; i < N; i++) {
+    const ni = (i + 1) % N;
+    mb.addQuad(wBot[i], wTop[i], wTop[ni], wBot[ni]);
+  }
+
+  // 3. Outer body shell (front bevel -> front shell wall -> parting seam groove -> back shell wall -> back bevel)
+  const slices = [];
+  const bSegs = 4;
+  // Front bevel
+  for (let i = 0; i <= bSegs; i++) {
+    const ang = (i / bSegs) * (Math.PI * 0.5);
+    slices.push({
+      inset: br * (1.0 - Math.sin(ang)),
+      z: hd - br + br * Math.cos(ang),
+      nz: Math.cos(ang),
+      nr: Math.sin(ang),
+      isFlatSide: i === bSegs
+    });
+  }
+  // Subtle injection-molded 2-shell parting seam groove around z = -0.02
+  slices.push({ inset: 0.0,   z: -0.012, nz: 0.0,  nr: 1.0, isFlatSide: true });
+  slices.push({ inset: 0.010, z: -0.018, nz: -0.6, nr: 0.8, isFlatSide: false });
+  slices.push({ inset: 0.010, z: -0.026, nz: 0.6,  nr: 0.8, isFlatSide: false });
+  slices.push({ inset: 0.0,   z: -0.032, nz: 0.0,  nr: 1.0, isFlatSide: true });
+
+  // Back bevel
+  for (let i = 0; i <= bSegs; i++) {
+    const ang = (i / bSegs) * (Math.PI * 0.5);
+    slices.push({
+      inset: br * (1.0 - Math.cos(ang)),
+      z: -hd + br - br * Math.sin(ang),
+      nz: -Math.sin(ang),
+      nr: Math.cos(ang),
+      isFlatSide: i === 0
+    });
+  }
+
+  const rings = slices.map(s => {
+    const pts = sampleRoundedRect(0, 0, hw - s.inset, hh - s.inset, Math.max(0.01, R - s.inset), cornerSegs, edgeSegs);
+    return pts.map(p => {
+      // Map top face silkscreen ONLY on flat top wall (ny > 0.96 and flat side)
+      let u = 0.005, v = 0.995;
+      if (s.isFlatSide && p.ny > 0.96) {
+        const tuv = topUV(p.x, s.z);
+        u = tuv[0]; v = tuv[1];
+      }
+      return mb.addVert(p.x, p.y, s.z, p.nx * s.nr, p.ny * s.nr, s.nz, u, v, -p.ny, p.nx, 0);
+    });
+  });
+
+  for (let s = 0; s < rings.length - 1; s++) {
+    for (let i = 0; i < N; i++) {
+      const ni = (i + 1) % N;
+      mb.addQuad(rings[s][i], rings[s + 1][i], rings[s + 1][ni], rings[s][ni]);
+    }
+  }
+
+  // 4. Flat back face (-Z) with rear silkscreen UV
+  const backPts = sampleRoundedRect(0, 0, hw - br, hh - br, R - br, cornerSegs, edgeSegs);
+  const bcUV = backUV(0, 0);
+  const bc = mb.addVert(0, 0, -hd, 0, 0, -1, bcUV[0], bcUV[1], -1, 0, 0);
+  const bRing = backPts.map(p => {
+    const uv = backUV(p.x, p.y);
+    return mb.addVert(p.x, p.y, -hd, 0, 0, -1, uv[0], uv[1], -1, 0, 0);
+  });
+  for (let i = 0; i < N; i++) {
+    mb.addTri(bc, bRing[(i + 1) % N], bRing[i]);
+  }
+
+  return mb.build();
+}
+
+// ============================================================================
+// Procedural Component Geometry Builders
+// ============================================================================
+
+// Knurled cylindrical metal volume knob (axis along +Y, base at y=0)
+function createKnurledKnob(radius, height, flutes = 48) {
+  const mb = new MeshBuilder();
+  const segs = flutes * 2;
+  const bevel = 0.018;
+
+  // Profile rings along Y: base -> ribbed cylinder -> chamfered top
+  const rings = [];
+  const yLevels = [
+    { y: 0.0,            rScale: 0.97, fluteAmp: 0.0,   ny: -0.2 },
+    { y: 0.014,          rScale: 1.00, fluteAmp: 0.022, ny: 0.0 },
+    { y: height - bevel, rScale: 1.00, fluteAmp: 0.022, ny: 0.0 },
+    { y: height - 0.004, rScale: 0.93, fluteAmp: 0.0,   ny: 0.65 },
+    { y: height,         rScale: 0.90, fluteAmp: 0.0,   ny: 0.95 }
+  ];
+
+  for (const lv of yLevels) {
+    const ring = [];
+    for (let i = 0; i <= segs; i++) {
+      const t = i / segs;
+      const a = t * Math.PI * 2;
+      const flute = Math.cos(a * flutes);
+      const r = radius * (lv.rScale + lv.fluteAmp * flute);
+      const x = Math.cos(a) * r;
+      const z = Math.sin(a) * r;
+      // Approximate normal perturbation from fluting
+      const dFlute = -Math.sin(a * flutes) * lv.fluteAmp * 5.2;
+      let nx = Math.cos(a) - Math.sin(a) * dFlute;
+      let nz = Math.sin(a) + Math.cos(a) * dFlute;
+      let ny = lv.ny;
+      const len = Math.hypot(nx, ny, nz) || 1;
+      ring.push(mb.addVert(x, lv.y, z, nx/len, ny/len, nz/len, t, lv.y / height, -Math.sin(a), 0, Math.cos(a)));
+    }
+    rings.push(ring);
+  }
+
+  for (let s = 0; s < rings.length - 1; s++) {
+    for (let i = 0; i < segs; i++) {
+      // Winding outward around Y axis
+      mb.addQuad(rings[s][i], rings[s][i+1], rings[s+1][i+1], rings[s+1][i]);
+    }
+  }
+
+  // Flat radial-brushed top cap
+  const topR = radius * 0.90;
+  const tc = mb.addVert(0, height, 0, 0, 1, 0, 0.5, 0.5, 1, 0, 0);
+  const tRing = [];
+  for (let i = 0; i <= segs; i++) {
+    const a = (i / segs) * Math.PI * 2;
+    tRing.push(mb.addVert(Math.cos(a)*topR, height, Math.sin(a)*topR, 0, 1, 0, 0.5+Math.cos(a)*0.5, 0.5+Math.sin(a)*0.5, -Math.sin(a), 0, Math.cos(a)));
+  }
+  for (let i = 0; i < segs; i++) mb.addTri(tc, tRing[i+1], tRing[i]);
+
+  return mb.build();
+}
+
+// Generic Cylinder (axis along Z or Y)
+function createCylinder(rOuter, rInner, depth, segs = 40, axis = 'z') {
+  const mb = new MeshBuilder();
+  const hd = depth * 0.5;
+  const pushP = (x, y, z, nx, ny, nz, u, v, tx, ty, tz) => {
+    if (axis === 'y') return mb.addVert(x, z, -y, nx, nz, -ny, u, v, tx, tz, -ty);
+    return mb.addVert(x, y, z, nx, ny, nz, u, v, tx, ty, tz);
+  };
+
+  // Outer wall
+  const oF = [], oB = [];
+  for (let i = 0; i <= segs; i++) {
+    const a = (i / segs) * Math.PI * 2;
+    const c = Math.cos(a), s = Math.sin(a);
+    oF.push(pushP(c*rOuter, s*rOuter,  hd, c, s, 0, i/segs, 1, -s, c, 0));
+    oB.push(pushP(c*rOuter, s*rOuter, -hd, c, s, 0, i/segs, 0, -s, c, 0));
+  }
+  for (let i = 0; i < segs; i++) mb.addQuad(oF[i], oB[i], oB[i+1], oF[i+1]);
+
+  if (rInner > 0.0001) {
+    // Inner wall
+    const iF = [], iB = [];
+    for (let i = 0; i <= segs; i++) {
+      const a = (i / segs) * Math.PI * 2;
+      const c = Math.cos(a), s = Math.sin(a);
+      iF.push(pushP(c*rInner, s*rInner,  hd, -c, -s, 0, i/segs, 1, s, -c, 0));
+      iB.push(pushP(c*rInner, s*rInner, -hd, -c, -s, 0, i/segs, 0, s, -c, 0));
+    }
+    for (let i = 0; i < segs; i++) mb.addQuad(iF[i], iF[i+1], iB[i+1], iB[i]);
+
+    // Front & back annular caps (uv.x encodes 0=inner, 1=outer for dynamic tape roll shader!)
+    const fIn = [], fOut = [], bIn = [], bOut = [];
+    for (let i = 0; i <= segs; i++) {
+      const a = (i / segs) * Math.PI * 2;
+      const c = Math.cos(a), s = Math.sin(a);
+      fIn.push(pushP(c*rInner, s*rInner,  hd, 0, 0,  1, 0, i/segs, -s, c, 0));
+      fOut.push(pushP(c*rOuter, s*rOuter, hd, 0, 0,  1, 1, i/segs, -s, c, 0));
+      bIn.push(pushP(c*rInner, s*rInner, -hd, 0, 0, -1, 0, i/segs,  s, -c, 0));
+      bOut.push(pushP(c*rOuter, s*rOuter,-hd, 0, 0, -1, 1, i/segs,  s, -c, 0));
+    }
+    for (let i = 0; i < segs; i++) {
+      mb.addQuad(fIn[i], fOut[i], fOut[i+1], fIn[i+1]);
+      mb.addQuad(bIn[i], bIn[i+1], bOut[i+1], bOut[i]);
+    }
+  } else {
+    // Solid disk caps
+    const fc = pushP(0, 0,  hd, 0, 0,  1, 0.5, 0.5, 1, 0, 0);
+    const bc = pushP(0, 0, -hd, 0, 0, -1, 0.5, 0.5, -1, 0, 0);
+    const fR = [], bR = [];
+    for (let i = 0; i <= segs; i++) {
+      const a = (i / segs) * Math.PI * 2;
+      const c = Math.cos(a), s = Math.sin(a);
+      fR.push(pushP(c*rOuter, s*rOuter,  hd, 0, 0,  1, 0.5+c*0.5, 0.5+s*0.5, -s, c, 0));
+      bR.push(pushP(c*rOuter, s*rOuter, -hd, 0, 0, -1, 0.5-c*0.5, 0.5+s*0.5,  s, -c, 0));
+    }
+    for (let i = 0; i < segs; i++) {
+      mb.addTri(fc, fR[i], fR[i+1]);
+      mb.addTri(bc, bR[i+1], bR[i]);
+    }
+  }
+  return mb.build();
+}
+
+// Dynamic Tape Roll Annulus (UV.x = 0 for inner, 1 for outer; radial vertex shader stretches it)
+function createDynamicTapeRollMesh(depth = 0.088, segs = 56) {
+  const mb = new MeshBuilder();
+  const hd = depth * 0.5;
+  // Build using unit radius 0.5 (inner) and 1.0 (outer) — vertex shader overrides radial length!
+  const fIn = [], fOut = [], oF = [], oB = [];
+  for (let i = 0; i <= segs; i++) {
+    const a = (i / segs) * Math.PI * 2;
+    const c = Math.cos(a), s = Math.sin(a);
+    fIn.push(mb.addVert(c*0.5, s*0.5,  hd, 0, 0, 1, 0.0, i/segs, -s, c, 0));
+    fOut.push(mb.addVert(c*1.0, s*1.0, hd, 0, 0, 1, 1.0, i/segs, -s, c, 0));
+    oF.push(mb.addVert(c*1.0, s*1.0,  hd, c, s, 0, 1.0, i/segs, -s, c, 0));
+    oB.push(mb.addVert(c*1.0, s*1.0, -hd, c, s, 0, 1.0, i/segs, -s, c, 0));
+  }
+  for (let i = 0; i < segs; i++) {
+    mb.addQuad(fIn[i], fOut[i], fOut[i+1], fIn[i+1]);
+    mb.addQuad(oF[i], oB[i], oB[i+1], oF[i+1]);
+  }
+  return mb.build();
+}
+
+// Iconic Cassette Reel Hub with 6 Crisp Inward Sprocket Teeth (卷轴 + 齿孔)
+function createToothedReelHub(rOuter = 0.132, rMid = 0.098, rTooth = 0.068, depth = 0.105, teeth = 6) {
+  const mb = new MeshBuilder();
+  const hd = depth * 0.5;
+  const subPerTooth = 8;
+  const N = teeth * subPerTooth;
+
+  // Inner profile alternates between circular arc at rMid and crisp trapezoidal tooth projecting inward to rTooth
+  const innerProfile = [];
+  for (let i = 0; i < N; i++) {
+    const a = (i / N) * Math.PI * 2;
+    const local = (i % subPerTooth) / subPerTooth;
+    // Tooth occupies local in [0.18, 0.52]
+    let r = rMid;
+    if (local >= 0.22 && local <= 0.48) r = rTooth;
+    else if (local > 0.14 && local < 0.22) r = lerp(rMid, rTooth, (local - 0.14) / 0.08);
+    else if (local > 0.48 && local < 0.56) r = lerp(rTooth, rMid, (local - 0.48) / 0.08);
+    innerProfile.push({ x: Math.cos(a) * r, y: Math.sin(a) * r, a });
+  }
+  const outerProfile = [];
+  for (let i = 0; i < N; i++) {
+    const a = (i / N) * Math.PI * 2;
+    outerProfile.push({ x: Math.cos(a) * rOuter, y: Math.sin(a) * rOuter, c: Math.cos(a), s: Math.sin(a) });
+  }
+
+  // Front face ring
+  const fIn = [], fOut = [], bIn = [], bOut = [];
+  for (let i = 0; i < N; i++) {
+    const ip = innerProfile[i], op = outerProfile[i];
+    fIn.push(mb.addVert(ip.x, ip.y,  hd, 0, 0,  1, 0, i/N, 1, 0, 0));
+    fOut.push(mb.addVert(op.x, op.y, hd, 0, 0,  1, 1, i/N, 1, 0, 0));
+    bIn.push(mb.addVert(ip.x, ip.y, -hd, 0, 0, -1, 0, i/N, -1, 0, 0));
+    bOut.push(mb.addVert(op.x, op.y,-hd, 0, 0, -1, 1, i/N, -1, 0, 0));
+  }
+  for (let i = 0; i < N; i++) {
+    const ni = (i + 1) % N;
+    mb.addQuad(fIn[i], fOut[i], fOut[ni], fIn[ni]);
+    mb.addQuad(bIn[i], bIn[ni], bOut[ni], bOut[i]);
+  }
+
+  // Outer rim wall
+  const oF = [], oB = [];
+  for (let i = 0; i < N; i++) {
+    const op = outerProfile[i];
+    oF.push(mb.addVert(op.x, op.y,  hd, op.c, op.s, 0, i/N, 1, -op.s, op.c, 0));
+    oB.push(mb.addVert(op.x, op.y, -hd, op.c, op.s, 0, i/N, 0, -op.s, op.c, 0));
+  }
+  for (let i = 0; i < N; i++) {
+    const ni = (i + 1) % N;
+    mb.addQuad(oF[i], oB[i], oB[ni], oF[ni]);
+  }
+
+  // Inner toothed wall (flat-shaded per segment so teeth edges look razor crisp!)
+  for (let i = 0; i < N; i++) {
+    const ni = (i + 1) % N;
+    const p0 = innerProfile[i], p1 = innerProfile[ni];
+    const dx = p1.x - p0.x, dy = p1.y - p0.y;
+    const len = Math.hypot(dx, dy) || 1;
+    // Inward-facing normal for CCW loop
+    const nx = -dy / len, ny = dx / len;
+    const v0 = mb.addVert(p0.x, p0.y,  hd, nx, ny, 0, 0, 1, dx/len, dy/len, 0);
+    const v1 = mb.addVert(p1.x, p1.y,  hd, nx, ny, 0, 1, 1, dx/len, dy/len, 0);
+    const v2 = mb.addVert(p1.x, p1.y, -hd, nx, ny, 0, 1, 0, dx/len, dy/len, 0);
+    const v3 = mb.addVert(p0.x, p0.y, -hd, nx, ny, 0, 0, 0, dx/len, dy/len, 0);
+    mb.addQuad(v0, v1, v2, v3);
+  }
+
+  return mb.build();
+}
+
+// Cassette Shell Frame with Panoramic Center Window Cutout
+function createCassetteShell() {
+  const mb = new MeshBuilder();
+  const hw = 0.74, hh = 0.49, hd = 0.072;
+  const winHw = 0.62, winHh = 0.25, winCy = 0.02;
+  const cSeg = 4, eSeg = 2;
+
+  const outer = sampleRoundedRect(0, 0, hw, hh, 0.045, cSeg, eSeg);
+  const inner = sampleRoundedRect(0, winCy, winHw, winHh, 0.04, cSeg, eSeg);
+  const N = outer.length;
+
+  // Front frame face around panoramic window
+  const fOut = outer.map(p => mb.addVert(p.x, p.y, hd, 0, 0, 1, (p.x+hw)/(2*hw), 1-(p.y+hh)/(2*hh), 1, 0, 0));
+  const fIn  = inner.map(p => mb.addVert(p.x, p.y, hd, 0, 0, 1, (p.x+hw)/(2*hw), 1-(p.y+hh)/(2*hh), 1, 0, 0));
+  for (let i = 0; i < N; i++) {
+    const ni = (i + 1) % N;
+    mb.addQuad(fIn[i], fOut[i], fOut[ni], fIn[ni]);
+  }
+
+  // Inner window rim wall
+  const wF = inner.map(p => mb.addVert(p.x, p.y,  hd, -p.nx, -p.ny, 0, 0, 0, 0, 0, -1));
+  const wB = inner.map(p => mb.addVert(p.x, p.y, -hd, -p.nx, -p.ny, 0, 0, 1, 0, 0, -1));
+  for (let i = 0; i < N; i++) {
+    const ni = (i + 1) % N;
+    mb.addQuad(wB[i], wF[i], wF[ni], wB[ni]);
+  }
+
+  // Outer shell perimeter wall
+  const oF = outer.map(p => mb.addVert(p.x, p.y,  hd, p.nx, p.ny, 0, 0, 0, -p.ny, p.nx, 0));
+  const oB = outer.map(p => mb.addVert(p.x, p.y, -hd, p.nx, p.ny, 0, 0, 1, -p.ny, p.nx, 0));
+  for (let i = 0; i < N; i++) {
+    const ni = (i + 1) % N;
+    mb.addQuad(oF[i], oB[i], oB[ni], oF[ni]);
+  }
+
+  // Solid dark back plate of cassette
+  const bc = mb.addVert(0, 0, -hd, 0, 0, -1, 0.5, 0.5, -1, 0, 0);
+  const bRing = outer.map(p => mb.addVert(p.x, p.y, -hd, 0, 0, -1, 0.5, 0.5, -1, 0, 0));
+  for (let i = 0; i < N; i++) mb.addTri(bc, bRing[(i + 1) % N], bRing[i]);
+
+  return mb.build();
+}
+
+// Recessed Rectangular Bezel Frame (for Dot-Matrix Screen)
+function createFrameBezel(w, h, border, depth) {
+  const mb = new MeshBuilder();
+  const hw = w * 0.5, hh = h * 0.5, hd = depth * 0.5;
+  const outer = sampleRoundedRect(0, 0, hw, hh, 0.035, 4, 2);
+  const inner = sampleRoundedRect(0, 0, hw - border, hh - border, 0.018, 4, 2);
+  const N = outer.length;
+
+  const fO = outer.map(p => mb.addVert(p.x, p.y, hd, 0, 0, 1, 0, 0, 1, 0, 0));
+  const fI = inner.map(p => mb.addVert(p.x, p.y, hd, 0, 0, 1, 0, 0, 1, 0, 0));
+  for (let i = 0; i < N; i++) {
+    const ni = (i + 1) % N;
+    mb.addQuad(fI[i], fO[i], fO[ni], fI[ni]);
+  }
+  const sF = outer.map(p => mb.addVert(p.x, p.y,  hd, p.nx, p.ny, 0, 0, 0, -p.ny, p.nx, 0));
+  const sB = outer.map(p => mb.addVert(p.x, p.y, -hd, p.nx, p.ny, 0, 0, 1, -p.ny, p.nx, 0));
+  const iF = inner.map(p => mb.addVert(p.x, p.y,  hd, -p.nx, -p.ny, 0, 0, 0, 0, 0, -1));
+  const iB = inner.map(p => mb.addVert(p.x, p.y, -hd, -p.nx, -p.ny, 0, 0, 1, 0, 0, -1));
+  for (let i = 0; i < N; i++) {
+    const ni = (i + 1) % N;
+    mb.addQuad(sF[i], sB[i], sB[ni], sF[ni]);
+    mb.addQuad(iB[i], iF[i], iF[ni], iB[ni]);
+  }
+  return mb.build();
+}
+
+// Flat Quad centered at origin facing +Z
+function createQuad(w, h) {
+  const mb = new MeshBuilder();
+  const hw = w * 0.5, hh = h * 0.5;
+  const v0 = mb.addVert(-hw, -hh, 0, 0, 0, 1, 0, 0, 1, 0, 0);
+  const v1 = mb.addVert( hw, -hh, 0, 0, 0, 1, 1, 0, 1, 0, 0);
+  const v2 = mb.addVert( hw,  hh, 0, 0, 0, 1, 1, 1, 1, 0, 0);
+  const v3 = mb.addVert(-hw,  hh, 0, 0, 0, 1, 0, 1, 1, 0, 0);
+  mb.addQuad(v0, v1, v2, v3);
+  return mb.build();
+}
+
+// Ground Plane Quad at y = -1.26
+function createGroundPlane(size = 24, y = -1.262) {
+  const mb = new MeshBuilder();
+  const hs = size * 0.5;
+  const v0 = mb.addVert(-hs, y, -hs, 0, 1, 0, 0, 0, 1, 0, 0);
+  const v1 = mb.addVert(-hs, y,  hs, 0, 1, 0, 0, 1, 1, 0, 0);
+  const v2 = mb.addVert( hs, y,  hs, 0, 1, 0, 1, 1, 1, 0, 0);
+  const v3 = mb.addVert( hs, y, -hs, 0, 1, 0, 1, 0, 1, 0, 0);
+  mb.addQuad(v0, v1, v2, v3);
+  return mb.build();
+}
+
+// ============================================================================
+// Procedural Canvas 2D Textures (Silkscreen Typography + Cassette Label)
+// ============================================================================
+function uploadCanvasTexture(cvs, flipY = false) {
+  const tex = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, tex);
+  gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, flipY ? 1 : 0);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, cvs);
+  gl.generateMipmap(gl.TEXTURE_2D);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  if (anisoExt) gl.texParameterf(gl.TEXTURE_2D, anisoExt.TEXTURE_MAX_ANISOTROPY_EXT, maxAniso);
+  gl.bindTexture(gl.TEXTURE_2D, null);
+  return tex;
+}
+
+// 1. Chassis Silkscreen Atlas (Front + Top Volume Scale + Rear Technical Spec)
+function createSilkscreenTexture() {
+  const W = 1024, H = 1536;
+  const c = document.createElement('canvas');
+  c.width = W; c.height = H;
+  const ctx = c.getContext('2d');
+  ctx.clearRect(0, 0, W, H);
+
+  const inkDark   = '#23211E';
+  const inkMid    = '#56524B';
+  const inkOrange = '#E85319';
+
+  // Map front chassis coords (x in [-1.08, 1.08], y in [-1.26, 1.26]) -> canvas px
+  const fH = H * 0.68;
+  const fx = (x) => ((x + 1.08) / 2.16) * W;
+  const fy = (y) => (1.0 - (y + 1.26) / 2.52) * fH;
+
+  // --- FRONT FACE SILKSCREEN ---
+  ctx.textBaseline = 'middle';
+
+  // Brand name: FORM (Dieter Rams / Braun inspired grotesque)
+  ctx.fillStyle = inkDark;
+  ctx.font = '700 44px "Helvetica Neue", Helvetica, Arial, sans-serif';
+  ctx.fillText('FORM', fx(-0.84), fy(1.01));
+
+  // Small crisp registration dot & model TP-84
+  ctx.fillStyle = inkOrange;
+  ctx.beginPath();
+  ctx.arc(fx(-0.44), fy(1.01), 6, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.fillStyle = inkMid;
+  ctx.font = '500 26px "Helvetica Neue", Helvetica, Arial, sans-serif';
+  ctx.fillText('TP-84', fx(-0.38), fy(1.01));
+
+  // Right side top technical marks: STEREO · DOLBY NR
+  ctx.textAlign = 'right';
+  ctx.fillStyle = inkDark;
+  ctx.font = '600 18px "Helvetica Neue", Helvetica, Arial, sans-serif';
+  ctx.fillText('STEREO', fx(0.76), fy(1.06));
+
+  // Classic minimalist Double-D Dolby icon + DOLBY NR
+  ctx.fillStyle = inkMid;
+  ctx.font = '600 15px "Helvetica Neue", Helvetica, Arial, sans-serif';
+  ctx.fillText('DOLBY NR', fx(0.76), fy(0.95));
+
+  // Mini double-D emblem to left of DOLBY NR
+  const ddX = fx(0.355), ddY = fy(0.95);
+  ctx.strokeStyle = inkMid;
+  ctx.lineWidth = 2.2;
+  ctx.strokeRect(ddX - 18, ddY - 8, 36, 16);
+  ctx.fillStyle = inkMid;
+  ctx.beginPath();
+  ctx.arc(ddX - 10, ddY, 5.5, -Math.PI*0.5, Math.PI*0.5);
+  ctx.fill();
+  ctx.beginPath();
+  ctx.arc(ddX + 10, ddY, 5.5, Math.PI*0.5, Math.PI*1.5);
+  ctx.fill();
+
+  // Subtle architectural rule line above display
+  ctx.strokeStyle = 'rgba(35,33,30,0.16)';
+  ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  ctx.moveTo(fx(-0.84), fy(0.86));
+  ctx.lineTo(fx(0.76), fy(0.86));
+  ctx.stroke();
+
+  // Subtle decorative precision speaker/mic micro-dots on upper center fascia
+  ctx.fillStyle = 'rgba(35,33,30,0.28)';
+  for (let row = 0; row < 2; row++) {
+    for (let col = 0; col < 5; col++) {
+      ctx.beginPath();
+      ctx.arc(fx(-0.12 + col * 0.045), fy(1.03 - row * 0.045), 2.1, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+
+  // Right-edge transport key icons & micro labels aligned cleanly in right column (x in [0.76, 1.04])
+  ctx.textAlign = 'right';
+  const keyMarks = [
+    { y:  0.72, sym: 'PLAY',  col: inkOrange },
+    { y:  0.38, sym: 'STOP',  col: inkDark },
+    { y:  0.08, sym: 'FF',    col: inkMid },
+    { y: -0.20, sym: 'REW',   col: inkMid },
+    { y: -0.58, sym: 'EJECT', col: inkDark }
+  ];
+  for (const km of keyMarks) {
+    // Small precision tick pointing to right edge button
+    ctx.strokeStyle = km.col;
+    ctx.lineWidth = 2.4;
+    ctx.beginPath();
+    ctx.moveTo(fx(0.975), fy(km.y));
+    ctx.lineTo(fx(1.03), fy(km.y));
+    ctx.stroke();
+
+    ctx.fillStyle = km.col;
+    ctx.font = '700 13px "Helvetica Neue", Helvetica, Arial, sans-serif';
+    ctx.fillText(km.sym, fx(0.955), fy(km.y));
+  }
+
+  // Bottom fascia labels below cassette door
+  ctx.textAlign = 'left';
+  ctx.fillStyle = inkMid;
+  ctx.font = '600 15px "Helvetica Neue", Helvetica, Arial, sans-serif';
+  ctx.fillText('PERSONAL CASSETTE PLAYER', fx(-0.84), fy(-1.07));
+
+  ctx.textAlign = 'right';
+  ctx.fillStyle = inkMid;
+  ctx.font = '600 14px "Helvetica Neue", Helvetica, Arial, sans-serif';
+  ctx.fillText('CrO2 / METAL  ·  AUTO STOP', fx(0.76), fy(-1.07));
+
+  // Tiny hinge center index mark
+  ctx.fillStyle = inkDark;
+  ctx.fillRect(fx(-0.12), fy(-0.985), fx(0.04) - fx(-0.12), 2.5);
+
+  // --- TOP FACE SILKSCREEN (v in [0.70, 0.83]) ---
+  const tY0 = H * 0.70, tH = H * 0.13;
+  const tx = (x) => ((x + 1.08) / 2.16) * W;
+  const tz = (z) => tY0 + ((z + 0.32) / 0.64) * tH;
+
+  // Radial calibrated volume scale around knob at (x=+0.52, z=0)
+  const kcx = tx(0.52), kcz = tz(0.0);
+  const pxPerUnitX = W / 2.16;
+  const pxPerUnitZ = tH / 0.64;
+
+  ctx.strokeStyle = inkDark;
+  for (let i = 0; i <= 10; i++) {
+    // Sweep from -135 deg to +135 deg around front (+Z is down in topUV)
+    const ang = lerp(-Math.PI * 1.25, Math.PI * 0.25, i / 10);
+    const isMajor = (i % 5 === 0);
+    const r0 = 0.245, r1 = isMajor ? 0.295 : 0.275;
+    ctx.lineWidth = isMajor ? 2.6 : 1.5;
+    ctx.strokeStyle = (i === 10) ? inkOrange : inkDark;
+    ctx.beginPath();
+    ctx.moveTo(kcx + Math.cos(ang) * r0 * pxPerUnitX, kcz + Math.sin(ang) * r0 * pxPerUnitZ);
+    ctx.lineTo(kcx + Math.cos(ang) * r1 * pxPerUnitX, kcz + Math.sin(ang) * r1 * pxPerUnitZ);
+    ctx.stroke();
+  }
+  ctx.textAlign = 'center';
+  ctx.fillStyle = inkDark;
+  ctx.font = '700 16px "Helvetica Neue", Helvetica, Arial, sans-serif';
+  ctx.fillText('VOLUME', tx(0.08), tz(0.0));
+  ctx.fillText('PHONES', tx(-0.62), tz(0.18));
+  ctx.fillStyle = inkMid;
+  ctx.font = '600 13px "Helvetica Neue", Helvetica, Arial, sans-serif';
+  ctx.fillText('3.5MM STEREO', tx(-0.62), tz(-0.18));
+
+  // --- BACK FACE SILKSCREEN (v in [0.85, 0.99]) ---
+  const bY0 = H * 0.85, bH = H * 0.14;
+  const bx = (x) => (1.0 - (x + 1.08) / 2.16) * W;
+  const by = (y) => bY0 + (1.0 - (y + 1.26) / 2.52) * bH;
+
+  // Crisp battery compartment outline on back
+  ctx.strokeStyle = 'rgba(35,33,30,0.30)';
+  ctx.lineWidth = 2.2;
+  ctx.strokeRect(bx(0.75), by(0.55), bx(-0.75) - bx(0.75), by(-0.92) - by(0.55));
+
+  ctx.textAlign = 'center';
+  ctx.fillStyle = inkMid;
+  ctx.font = '700 20px "Helvetica Neue", Helvetica, Arial, sans-serif';
+  ctx.fillText('FORM  TP-84  ·  DC 3V  (2 × AA)', bx(0.0), by(0.88));
+  ctx.font = '500 14px "Helvetica Neue", Helvetica, Arial, sans-serif';
+  ctx.fillText('DESIGNED IN FRANKFURT / TOKYO  ·  SER. NO. 84-0192', bx(0.0), by(-1.05));
+  ctx.fillText('OPEN ▾  BATTERY', bx(0.0), by(-0.22));
+
+  return uploadCanvasTexture(c, false);
+}
+
+// 2. Retro Minimalist Cassette Paper Label Texture
+function createCassetteLabelTexture() {
+  const W = 768, H = 192;
+  const c = document.createElement('canvas');
+  c.width = W; c.height = H;
+  const ctx = c.getContext('2d');
+
+  // Warm cream archival paper stock
+  ctx.fillStyle = '#EFECE3';
+  ctx.fillRect(0, 0, W, H);
+
+  // Dieter Rams / Braun / Maxell precision horizontal stripe band
+  ctx.fillStyle = '#E85319';
+  ctx.fillRect(0, 0, W, 38);
+  ctx.fillStyle = '#252422';
+  ctx.fillRect(0, 38, W, 16);
+
+  // Side A badge
+  ctx.fillStyle = '#252422';
+  ctx.fillRect(28, 72, 62, 62);
+  ctx.fillStyle = '#EFECE3';
+  ctx.font = '700 40px "Helvetica Neue", Helvetica, Arial, sans-serif';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText('A', 59, 105);
+
+  // Label typography
+  ctx.textAlign = 'left';
+  ctx.fillStyle = '#252422';
+  ctx.font = '700 32px "Helvetica Neue", Helvetica, Arial, sans-serif';
+  ctx.fillText('FORM AUDIO  C-60', 112, 92);
+
+  ctx.fillStyle = '#605C55';
+  ctx.font = '600 18px "Helvetica Neue", Helvetica, Arial, sans-serif';
+  ctx.fillText('HIGH BIAS  ·  TYPE II CrO2  ·  70μs EQ', 112, 130);
+
+  // Subtle index writing lines on right
+  ctx.strokeStyle = 'rgba(37,36,34,0.25)';
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.moveTo(520, 96); ctx.lineTo(735, 96);
+  ctx.moveTo(520, 132); ctx.lineTo(735, 132);
+  ctx.stroke();
+
+  ctx.textAlign = 'right';
+  ctx.fillStyle = '#E85319';
+  ctx.font = '700 20px "Helvetica Neue", Helvetica, Arial, sans-serif';
+  ctx.fillText('STEREO', 735, 22);
+
+  return uploadCanvasTexture(c, true);
+}
+
+const silkscreenTex = createSilkscreenTexture();
+const cassetteLabelTex = createCassetteLabelTexture();
+
+// ============================================================================
+// Instantiate Procedural Scene Meshes
+// ============================================================================
+const meshes = {
+  chassis:        createWalkmanChassis(),
+  bayBackplate:   createBeveledRoundedBox(1.56, 1.08, 0.04, 0.04, 0.008, 4, 1),
+  mechPlate:      createBeveledRoundedBox(1.32, 0.42, 0.025, 0.03, 0.006, 3, 1),
+  headBlock:      createBeveledRoundedBox(0.28, 0.14, 0.10, 0.02, 0.012, 3, 2),
+  pinchRoller:    createCylinder(0.068, 0.024, 0.085, 28, 'z'),
+  capstan:        createCylinder(0.018, 0.0, 0.15, 20, 'z'),
+  spindleBase:    createCylinder(0.072, 0.0, 0.10, 24, 'z'),
+  spindleFin:     createBeveledRoundedBox(0.020, 0.105, 0.10, 0.004, 0.003, 2, 1),
+
+  screenBezel:    createFrameBezel(1.60, 0.42, 0.055, 0.036),
+  screenQuad:     createQuad(1.49, 0.315),
+
+  cassetteShell:  createCassetteShell(),
+  cassetteBridge: createBeveledRoundedBox(1.06, 0.21, 0.175, 0.035, 0.014, 3, 2),
+  cassetteLabel:  createQuad(1.36, 0.21),
+  reelHub:        createToothedReelHub(0.130, 0.095, 0.064, 0.102, 6),
+  tapeRoll:       createDynamicTapeRollMesh(0.084, 56),
+  tapeRibbon:     createBeveledRoundedBox(1.10, 0.028, 0.075, 0.004, 0.002, 2, 1),
+  guideRoller:    createCylinder(0.042, 0.016, 0.09, 20, 'z'),
+
+  doorWindow:     createBeveledRoundedBox(1.58, 1.12, 0.034, 0.052, 0.012, 5, 3),
+  doorTopTrim:    createBeveledRoundedBox(1.56, 0.068, 0.044, 0.024, 0.009, 4, 2),
+  doorLatchLip:   createBeveledRoundedBox(0.32, 0.026, 0.052, 0.008, 0.005, 3, 1),
+
+  btnPlay:        createBeveledRoundedBox(0.18, 0.27, 0.23, 0.026, 0.014, 4, 2),
+  btnStop:        createBeveledRoundedBox(0.17, 0.23, 0.23, 0.024, 0.014, 4, 2),
+  btnSmall:       createBeveledRoundedBox(0.17, 0.21, 0.23, 0.024, 0.014, 4, 2),
+  btnEject:       createBeveledRoundedBox(0.17, 0.25, 0.23, 0.024, 0.014, 4, 2),
+  btnSlotBezel:   createBeveledRoundedBox(0.04, 1.56, 0.28, 0.02, 0.008, 3, 1),
+
+  volumeKnob:     createKnurledKnob(0.21, 0.165, 48),
+  knobMarker:     createBeveledRoundedBox(0.024, 0.016, 0.135, 0.006, 0.003, 2, 1),
+  knobWell:       createCylinder(0.235, 0.212, 0.018, 40, 'y'),
+  jackCollar:     createCylinder(0.088, 0.052, 0.024, 32, 'y'),
+  jackHole:       createCylinder(0.052, 0.0, 0.016, 24, 'y'),
+  screwHead:      createCylinder(0.032, 0.0, 0.012, 16, 'z'),
+
+  ground:         createGroundPlane(26, -1.262)
+};
+
+// ============================================================================
+// Web Audio API Synthesizer (Mechanical Clicks + Lo-Fi Tape Melody + Hiss/Wow)
+// ============================================================================
+class WalkmanAudio {
+  constructor() {
+    this.ctx = null;
+    this.masterGain = null;
+    this.musicBus = null;
+    this.hissGain = null;
+    this.analyser = null;
+    this.timeData = null;
+    this.motorGain = null;
+    this.motorOsc = null;
+    this.volume = 0.72;
+    this.isPlaying = false;
+    this.mode = 0; // 0:STOP, 1:PLAY, 2:FF, 3:REW, 4:EJECT
+    this.stepIndex = 0;
+    this.nextNoteTime = 0;
+    this.track = 1;
+    this.synthLevel = 0;
+  }
+
+  ensureInit() {
+    if (this.ctx) {
+      if (this.ctx.state === 'suspended') this.ctx.resume();
+      return;
+    }
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return;
+    const ctx = new AC();
+    this.ctx = ctx;
+
+    // Tape tone shaping chain: Music -> Warmth EQ -> LowPass -> Wow/Flutter Delay -> MasterGain -> Analyser -> Out
+    this.musicBus = ctx.createGain();
+    this.musicBus.gain.value = 0.85;
+
+    const warmth = ctx.createBiquadFilter();
+    warmth.type = 'peaking';
+    warmth.frequency.value = 210;
+    warmth.Q.value = 0.9;
+    warmth.gain.value = 3.2;
+
+    const tapeLP = ctx.createBiquadFilter();
+    tapeLP.type = 'lowpass';
+    tapeLP.frequency.value = 4600;
+    tapeLP.Q.value = 0.65;
+
+    // Authentic analog tape Wow (0.58Hz) & Flutter (6.1Hz) modulating a short delay line
+    const wowDelay = ctx.createDelay(0.08);
+    wowDelay.delayTime.value = 0.016;
+
+    const wowOsc = ctx.createOscillator();
+    wowOsc.frequency.value = 0.58;
+    const wowDepth = ctx.createGain();
+    wowDepth.gain.value = 0.00055;
+    wowOsc.connect(wowDepth);
+    wowDepth.connect(wowDelay.delayTime);
+    wowOsc.start();
+
+    const flutOsc = ctx.createOscillator();
+    flutOsc.frequency.value = 6.1;
+    const flutDepth = ctx.createGain();
+    flutDepth.gain.value = 0.00014;
+    flutOsc.connect(flutDepth);
+    flutDepth.connect(wowDelay.delayTime);
+    flutOsc.start();
+
+    // Subtle analog tape hiss (continuous filtered noise buffer)
+    const hissLen = ctx.sampleRate * 2;
+    const hissBuf = ctx.createBuffer(1, hissLen, ctx.sampleRate);
+    const hd = hissBuf.getChannelData(0);
+    let last = 0;
+    for (let i = 0; i < hissLen; i++) {
+      const w = Math.random() * 2 - 1;
+      last = last * 0.35 + w * 0.65; // slightly colored hiss
+      hd[i] = last;
+    }
+    const hissSrc = ctx.createBufferSource();
+    hissSrc.buffer = hissBuf;
+    hissSrc.loop = true;
+
+    const hissBP = ctx.createBiquadFilter();
+    hissBP.type = 'bandpass';
+    hissBP.frequency.value = 4200;
+    hissBP.Q.value = 0.55;
+
+    this.hissGain = ctx.createGain();
+    this.hissGain.gain.value = 0.0;
+
+    hissSrc.connect(hissBP);
+    hissBP.connect(this.hissGain);
+    this.hissGain.connect(wowDelay);
+    hissSrc.start();
+
+    // Master volume + Analyser for real-time dot-matrix level bar
+    this.masterGain = ctx.createGain();
+    this.masterGain.gain.value = this.volume;
+
+    this.analyser = ctx.createAnalyser();
+    this.analyser.fftSize = 256;
+    this.timeData = new Uint8Array(this.analyser.fftSize);
+
+    this.musicBus.connect(warmth);
+    warmth.connect(tapeLP);
+    tapeLP.connect(wowDelay);
+    wowDelay.connect(this.masterGain);
+    this.masterGain.connect(this.analyser);
+    this.analyser.connect(ctx.destination);
+
+    // FF / REW subtle cassette motor whir
+    this.motorOsc = ctx.createOscillator();
+    this.motorOsc.type = 'sawtooth';
+    this.motorOsc.frequency.value = 185;
+    const motorLP = ctx.createBiquadFilter();
+    motorLP.type = 'bandpass';
+    motorLP.frequency.value = 620;
+    motorLP.Q.value = 1.8;
+    this.motorGain = ctx.createGain();
+    this.motorGain.gain.value = 0.0;
+    this.motorOsc.connect(motorLP);
+    motorLP.connect(this.motorGain);
+    this.motorGain.connect(ctx.destination);
+    this.motorOsc.start();
+  }
+
+  setVolume(v) {
+    this.volume = clamp(v, 0, 1);
+    if (this.masterGain && this.ctx) {
+      this.masterGain.gain.setTargetAtTime(this.volume * this.volume * 0.95, this.ctx.currentTime, 0.015);
+    }
+  }
+
+  // Synthesize tactile mechanical button clicks (zero external samples)
+  playClick(kind = 'press') {
+    this.ensureInit();
+    if (!this.ctx) return;
+    const ctx = this.ctx;
+    const now = ctx.currentTime;
+
+    // 1. Crisp plastic/metal transient snap (short filtered noise burst)
+    const dur = kind === 'eject' ? 0.075 : 0.032;
+    const len = Math.floor(ctx.sampleRate * dur);
+    const buf = ctx.createBuffer(1, len, ctx.sampleRate);
+    const d = buf.getChannelData(0);
+    for (let i = 0; i < len; i++) {
+      const env = Math.exp(-i / (ctx.sampleRate * (kind === 'eject' ? 0.018 : 0.0055)));
+      d[i] = (Math.random() * 2 - 1) * env;
+    }
+    const noise = ctx.createBufferSource();
+    noise.buffer = buf;
+
+    const bp = ctx.createBiquadFilter();
+    bp.type = 'bandpass';
+    bp.frequency.value = kind === 'stop' ? 2400 : kind === 'eject' ? 1450 : 3100;
+    bp.Q.value = 1.4;
+
+    const nGain = ctx.createGain();
+    nGain.gain.value = kind === 'eject' ? 0.28 : 0.22;
+
+    noise.connect(bp);
+    bp.connect(nGain);
+    nGain.connect(ctx.destination);
+    noise.start(now);
+
+    // 2. Mechanical latch body thud
+    const osc = ctx.createOscillator();
+    osc.type = 'triangle';
+    const f0 = kind === 'stop' ? 190 : kind === 'eject' ? 135 : 230;
+    const f1 = kind === 'eject' ? 52 : 68;
+    osc.frequency.setValueAtTime(f0, now);
+    osc.frequency.exponentialRampToValueAtTime(f1, now + 0.032);
+
+    const oGain = ctx.createGain();
+    oGain.gain.setValueAtTime(0.20, now);
+    oGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.042);
+
+    osc.connect(oGain);
+    oGain.connect(ctx.destination);
+    osc.start(now);
+    osc.stop(now + 0.048);
+
+    // 3. Secondary mechanical latch / spring pop echo
+    if (kind === 'latch' || kind === 'eject') {
+      const t2 = now + (kind === 'eject' ? 0.085 : 0.042);
+      const osc2 = ctx.createOscillator();
+      osc2.type = 'sine';
+      osc2.frequency.setValueAtTime(kind === 'eject' ? 280 : 520, t2);
+      osc2.frequency.exponentialRampToValueAtTime(kind === 'eject' ? 110 : 180, t2 + 0.035);
+      const g2 = ctx.createGain();
+      g2.gain.setValueAtTime(kind === 'eject' ? 0.14 : 0.08, t2);
+      g2.gain.exponentialRampToValueAtTime(0.0008, t2 + 0.042);
+      osc2.connect(g2);
+      g2.connect(ctx.destination);
+      osc2.start(t2);
+      osc2.stop(t2 + 0.046);
+    }
+  }
+
+  setMode(newMode) {
+    this.mode = newMode;
+    this.isPlaying = (newMode === 1);
+    if (!this.ctx) return;
+    const now = this.ctx.currentTime;
+    // Smoothly bring in cassette tape hiss on PLAY
+    if (this.hissGain) {
+      this.hissGain.gain.setTargetAtTime(this.isPlaying ? 0.022 : 0.0, now, 0.08);
+    }
+    // Subtle motor whir on FF / REW
+    if (this.motorGain && this.motorOsc) {
+      const fast = (newMode === 2 || newMode === 3);
+      this.motorOsc.frequency.setTargetAtTime(newMode === 2 ? 240 : 210, now, 0.04);
+      this.motorGain.gain.setTargetAtTime(fast ? 0.018 : 0.0, now, 0.05);
+    }
+    if (this.isPlaying) {
+      this.nextNoteTime = Math.max(this.nextNoteTime, now + 0.05);
+    }
+  }
+
+  // Schedule nostalgic 1980s warm analog synth loop (3 distinct tracks along tape)
+  scheduleMusic(trackNum) {
+    this.track = trackNum;
+    if (!this.isPlaying || !this.ctx) return;
+    const ctx = this.ctx;
+    const stepDur = 0.23; // ~130 BPM eighth notes
+
+    // 3 cohesive 16-step nostalgic 80s synth loops (MIDI note numbers)
+    const tracks = {
+      1: {
+        lead: [69, 0, 72, 76, 74, 0, 72, 69,  67, 0, 71, 74, 72, 0, 69, 64],
+        bass: [41, 0, 41, 0,  40, 0, 40, 0,   38, 0, 38, 0,  36, 0, 43, 0],
+        pad:  [57, 60, 64]
+      },
+      2: {
+        lead: [72, 76, 79, 0, 76, 72, 74, 0,  71, 74, 79, 0, 76, 74, 72, 0],
+        bass: [45, 0, 45, 0,  41, 0, 41, 0,   43, 0, 43, 0,  40, 0, 40, 0],
+        pad:  [57, 60, 67]
+      },
+      3: {
+        lead: [74, 0, 78, 81, 76, 0, 74, 71,  73, 0, 76, 78, 74, 0, 69, 0],
+        bass: [38, 0, 45, 0,  47, 0, 42, 0,   43, 0, 47, 0,  45, 0, 45, 0],
+        pad:  [54, 57, 62]
+      }
+    };
+    const pat = tracks[trackNum] || tracks[1];
+
+    while (this.nextNoteTime < ctx.currentTime + 0.16) {
+      const idx = this.stepIndex % 16;
+      const t = this.nextNoteTime;
+
+      const leadMidi = pat.lead[idx];
+      if (leadMidi > 0) {
+        this.triggerVoice(leadMidi, t, stepDur * 1.45, 'triangle', 0.19, 2600);
+        // Subtle detuned analog chorus twin
+        this.triggerVoice(leadMidi + 0.08, t, stepDur * 1.45, 'sine', 0.09, 2200);
+        this.synthLevel = Math.max(this.synthLevel, 0.72);
+      }
+
+      const bassMidi = pat.bass[idx];
+      if (bassMidi > 0) {
+        this.triggerVoice(bassMidi, t, stepDur * 1.7, 'sawtooth', 0.13, 520);
+        this.synthLevel = Math.max(this.synthLevel, 0.85);
+      }
+
+      // Warm sustained analog chord shimmer on beat 1 & 9
+      if (idx === 0 || idx === 8) {
+        for (const pm of pat.pad) {
+          this.triggerVoice(pm, t, stepDur * 6.5, 'sine', 0.045, 1100);
+        }
+      }
+
+      this.nextNoteTime += stepDur;
+      this.stepIndex++;
+    }
+  }
+
+  triggerVoice(midi, time, dur, wave, amp, cutoff) {
+    const ctx = this.ctx;
+    const freq = 440 * Math.pow(2, (midi - 69) / 12);
+    const osc = ctx.createOscillator();
+    osc.type = wave;
+    osc.frequency.setValueAtTime(freq, time);
+
+    const lp = ctx.createBiquadFilter();
+    lp.type = 'lowpass';
+    lp.frequency.setValueAtTime(cutoff, time);
+    lp.frequency.exponentialRampToValueAtTime(Math.max(220, cutoff * 0.35), time + dur);
+
+    const env = ctx.createGain();
+    env.gain.setValueAtTime(0.0001, time);
+    env.gain.linearRampToValueAtTime(amp, time + 0.018);
+    env.gain.exponentialRampToValueAtTime(0.0006, time + dur);
+
+    osc.connect(lp);
+    lp.connect(env);
+    env.connect(this.musicBus);
+    osc.start(time);
+    osc.stop(time + dur + 0.02);
+  }
+
+  getAudioLevel(dt) {
+    this.synthLevel = Math.max(0, this.synthLevel - dt * 2.2);
+    if (!this.isPlaying) return 0.0;
+    if (this.analyser && this.timeData) {
+      this.analyser.getByteTimeDomainData(this.timeData);
+      let sum = 0;
+      for (let i = 0; i < this.timeData.length; i++) {
+        const v = (this.timeData[i] - 128) / 128;
+        sum += v * v;
+      }
+      const rms = Math.sqrt(sum / this.timeData.length);
+      return clamp(rms * 4.4, 0.04, 0.98);
+    }
+    return this.synthLevel * this.volume;
+  }
+}
+
+const audio = new WalkmanAudio();
+
+// ============================================================================
+// Walkman Mechanical State, Physics & Transport Controls
+// ============================================================================
+const MODE = { STOP: 0, PLAY: 1, FF: 2, REW: 3, EJECT: 4 };
+
+const state = {
+  mode: MODE.STOP,
+  pendingMode: null,
+
+  // Tape physics: pos in [0, 1]. Start at 0.22 so left roll is visibly thicker than right!
+  tapePos: 0.22,
+  playTime: 26.4, // seconds synced to tapePos (total virtual side ~120s)
+  reelAngleL: 0.4,
+  reelAngleR: 1.1,
+
+  // Door & cassette eject spring-damper
+  doorAngle: 0.0,
+  doorVel: 0.0,
+  doorTarget: 0.0,
+  cassetteLift: 0.0,
+  cassetteLiftVel: 0.0,
+
+  // 5 Physical Buttons (spring-damped inward travel 0..1)
+  buttons: {
+    play:  { pos: 0, vel: 0, target: 0, pulse: 0 },
+    stop:  { pos: 0, vel: 0, target: 0, pulse: 0 },
+    ff:    { pos: 0, vel: 0, target: 0, pulse: 0 },
+    rew:   { pos: 0, vel: 0, target: 0, pulse: 0 },
+    eject: { pos: 0, vel: 0, target: 0, pulse: 0 }
+  },
+
+  // Volume dial (0..1)
+  volume: 0.72,
+  volumeSmooth: 0.72,
+  volFlash: 0.0,
+
+  // Level meter smooth & peak-hold
+  meterLevel: 0.0,
+  meterPeak: 0.0,
+  meterPeakHold: 0.0,
+
+  // Interactive hover state
+  hoverId: null
+};
+
+// Camera Orbit State (with inertia, damping & gentle auto-return to handsome default angle)
+const cam = {
+  defaultYaw: 0.42,    // 3/4 view showing front face AND all 5 tactile side buttons on right!
+  defaultPitch: 0.25,  // Slight top-down angle showing brushed aluminum volume dial & scale!
+  defaultDist: 5.45,
+
+  yaw: 0.42,
+  pitch: 0.25,
+  dist: 5.45,
+  targetDist: 5.45,
+
+  velYaw: 0.0,
+  velPitch: 0.0,
+  dragging: false,
+  knobDragging: false,
+  idleTime: 0.0,
+  lastX: 0,
+  lastY: 0,
+  downX: 0,
+  downY: 0,
+  dragMoved: false
+};
+
+function setTransportMode(newMode) {
+  // If ejected and user presses Play/FF/REW, close door first then engage!
+  if (state.mode === MODE.EJECT && (newMode === MODE.PLAY || newMode === MODE.FF || newMode === MODE.REW)) {
+    state.mode = MODE.STOP;
+    state.doorTarget = 0.0;
+    state.pendingMode = newMode;
+    audio.playClick('stop');
+    return;
+  }
+
+  // Toggle EJECT if already ejected
+  if (newMode === MODE.EJECT && state.mode === MODE.EJECT) {
+    state.mode = MODE.STOP;
+    state.doorTarget = 0.0;
+    state.buttons.eject.pulse = 0.16;
+    audio.playClick('stop');
+    audio.setMode(MODE.STOP);
+    updateStatusReadout();
+    return;
+  }
+
+  // Auto-rewind slightly if hitting PLAY at very end of tape
+  if (newMode === MODE.PLAY && state.tapePos >= 0.99) {
+    state.tapePos = 0.04;
+    state.playTime = state.tapePos * 120.0;
+  }
+
+  state.mode = newMode;
+  state.pendingMode = null;
+
+  // Mechanical button latch targets
+  state.buttons.play.target  = (newMode === MODE.PLAY) ? 0.62 : 0.0;
+  state.buttons.ff.target    = (newMode === MODE.FF)   ? 0.62 : 0.0;
+  state.buttons.rew.target   = (newMode === MODE.REW)  ? 0.62 : 0.0;
+  state.buttons.stop.target  = 0.0;
+  state.buttons.eject.target = 0.0;
+
+  if (newMode === MODE.PLAY)  { state.buttons.play.pulse = 0.14;  audio.playClick('latch'); }
+  if (newMode === MODE.FF)    { state.buttons.ff.pulse = 0.14;    audio.playClick('latch'); }
+  if (newMode === MODE.REW)   { state.buttons.rew.pulse = 0.14;   audio.playClick('latch'); }
+  if (newMode === MODE.STOP)  { state.buttons.stop.pulse = 0.18;  audio.playClick('stop'); }
+  if (newMode === MODE.EJECT) {
+    state.buttons.eject.pulse = 0.20;
+    state.doorTarget = 0.78; // ~44.7 deg spring-open!
+    state.doorVel += 2.6;    // crisp mechanical spring kick!
+    audio.playClick('eject');
+  } else {
+    state.doorTarget = 0.0;
+  }
+
+  audio.setMode(newMode);
+  updateStatusReadout();
+}
+
+function updateStatusReadout() {
+  const names = ['STOP', 'PLAY', 'FF »', 'REW «', 'EJECT'];
+  const volPct = Math.round(state.volume * 100);
+  statusEl.textContent = `${names[state.mode]} · VOL ${volPct}%`;
+}
+
+// ============================================================================
+// Ray Picking (Exact Ray-AABB in Local Space for Side Buttons, Knob, Door)
+// ============================================================================
+const projMat = M4.create();
+const viewMat = M4.create();
+const viewProjMat = M4.create();
+const invViewProjMat = M4.create();
+const camPosArr = new Float32Array(3);
+
+// Interactive hit volumes in Walkman world space (with slight ergonomic padding)
+const PICKABLES = [
+  { id: 'play',   label: 'PLAY',   min: [1.02,  0.56, -0.16], max: [1.26,  0.88, 0.18] },
+  { id: 'stop',   label: 'STOP',   min: [1.02,  0.24, -0.16], max: [1.26,  0.52, 0.18] },
+  { id: 'ff',     label: 'FF »',   min: [1.02, -0.05, -0.16], max: [1.26,  0.21, 0.18] },
+  { id: 'rew',    label: 'REW «',  min: [1.02, -0.33, -0.16], max: [1.26, -0.07, 0.18] },
+  { id: 'eject',  label: 'EJECT',  min: [1.02, -0.73, -0.16], max: [1.26, -0.43, 0.18] },
+  { id: 'volume', label: 'VOLUME (DRAG)', min: [0.27, 1.22, -0.25], max: [0.77, 1.48, 0.25] }
+];
+
+function rayAABB(ro, rd, bMin, bMax) {
+  let tmin = -1e9, tmax = 1e9;
+  for (let i = 0; i < 3; i++) {
+    if (Math.abs(rd[i]) < 1e-7) {
+      if (ro[i] < bMin[i] || ro[i] > bMax[i]) return -1;
+    } else {
+      const inv = 1.0 / rd[i];
+      let t1 = (bMin[i] - ro[i]) * inv;
+      let t2 = (bMax[i] - ro[i]) * inv;
+      if (t1 > t2) { const tmp = t1; t1 = t2; t2 = tmp; }
+      tmin = Math.max(tmin, t1);
+      tmax = Math.min(tmax, t2);
+      if (tmin > tmax) return -1;
+    }
+  }
+  return tmax >= 0 ? (tmin >= 0 ? tmin : tmax) : -1;
+}
+
+function getRayFromClient(clientX, clientY) {
+  const rect = canvas.getBoundingClientRect();
+  const nx = ((clientX - rect.left) / rect.width) * 2 - 1;
+  const ny = 1 - ((clientY - rect.top) / rect.height) * 2;
+  const pNear = M4.transformPoint(invViewProjMat, [nx, ny, -1]);
+  const pFar  = M4.transformPoint(invViewProjMat, [nx, ny,  1]);
+  const dx = pFar[0] - pNear[0], dy = pFar[1] - pNear[1], dz = pFar[2] - pNear[2];
+  const len = Math.hypot(dx, dy, dz) || 1;
+  return { ro: pNear, rd: [dx/len, dy/len, dz/len] };
+}
+
+function pickInteractive(clientX, clientY) {
+  const { ro, rd } = getRayFromClient(clientX, clientY);
+  let best = null;
+  let bestT = 1e9;
+
+  for (const item of PICKABLES) {
+    const t = rayAABB(ro, rd, item.min, item.max);
+    if (t > 0 && t < bestT) {
+      bestT = t;
+      best = item;
+    }
+  }
+
+  // Also allow clicking open cassette door to close it gracefully
+  if (state.mode === MODE.EJECT && state.doorAngle > 0.25) {
+    // Transform ray into door hinge space
+    const doorMat = M4.create();
+    M4.translate(doorMat, doorMat, -0.04, -0.94, 0.315);
+    M4.rotateX(doorMat, doorMat, state.doorAngle);
+    const invDoor = M4.create();
+    M4.invert(invDoor, doorMat);
+    const lro = M4.transformPoint(invDoor, ro);
+    const lrd = M4.transformDir(invDoor, rd);
+    const td = rayAABB(lro, lrd, [-0.80, 0.0, -0.05], [0.80, 1.13, 0.06]);
+    if (td > 0 && td < bestT) {
+      bestT = td;
+      best = { id: 'door', label: 'CLOSE DOOR' };
+    }
+  }
+
+  return best;
+}
+
+// ============================================================================
+// Pointer, Wheel & Keyboard Event Handling
+// ============================================================================
+canvas.addEventListener('pointerdown', (e) => {
+  if (e.button !== 0) return;
+  canvas.setPointerCapture(e.pointerId);
+  cam.lastX = cam.downX = e.clientX;
+  cam.lastY = cam.downY = e.clientY;
+  cam.dragMoved = false;
+  cam.idleTime = 0;
+
+  const hit = pickInteractive(e.clientX, e.clientY);
+  if (hit && hit.id === 'volume') {
+    cam.knobDragging = true;
+    canvas.className = 'knob';
+    audio.ensureInit();
+    state.volFlash = 1.4;
+    return;
+  }
+
+  cam.dragging = true;
+  if (!hit) canvas.className = 'dragging';
+});
+
+canvas.addEventListener('pointermove', (e) => {
+  const dx = e.clientX - cam.lastX;
+  const dy = e.clientY - cam.lastY;
+  cam.lastX = e.clientX;
+  cam.lastY = e.clientY;
+
+  if (Math.hypot(e.clientX - cam.downX, e.clientY - cam.downY) > 4) {
+    cam.dragMoved = true;
+  }
+
+  if (cam.knobDragging) {
+    cam.idleTime = 0;
+    const delta = (dx - dy * 0.65) * 0.0052;
+    state.volume = clamp(state.volume + delta, 0.0, 1.0);
+    state.volFlash = 1.4;
+    audio.setVolume(state.volume);
+    updateStatusReadout();
+    tooltipEl.textContent = `VOLUME ${Math.round(state.volume * 100)}%`;
+    tooltipEl.style.left = `${e.clientX}px`;
+    tooltipEl.style.top  = `${e.clientY}px`;
+    tooltipEl.classList.add('show');
+    return;
+  }
+
+  if (cam.dragging) {
+    cam.idleTime = 0;
+    const sens = 0.0072;
+    cam.yaw -= dx * sens;
+    cam.pitch = clamp(cam.pitch + dy * sens, -1.15, 1.25);
+    cam.velYaw = -dx * sens * 0.45;
+    cam.velPitch = dy * sens * 0.45;
+    tooltipEl.classList.remove('show');
+    return;
+  }
+
+  // Hover ray pick
+  const hit = pickInteractive(e.clientX, e.clientY);
+  state.hoverId = hit ? hit.id : null;
+  if (hit) {
+    canvas.className = (hit.id === 'volume') ? 'knob' : 'pointer';
+    tooltipEl.textContent = hit.label;
+    tooltipEl.style.left = `${e.clientX}px`;
+    tooltipEl.style.top  = `${e.clientY}px`;
+    tooltipEl.classList.add('show');
+  } else {
+    canvas.className = '';
+    tooltipEl.classList.remove('show');
+  }
+});
+
+canvas.addEventListener('pointerup', (e) => {
+  if (cam.knobDragging) {
+    cam.knobDragging = false;
+    tooltipEl.classList.remove('show');
+    canvas.className = '';
+    return;
+  }
+  const wasClick = !cam.dragMoved;
+  cam.dragging = false;
+  canvas.className = '';
+
+  if (wasClick) {
+    const hit = pickInteractive(e.clientX, e.clientY);
+    if (hit) {
+      if (hit.id === 'play')  setTransportMode(MODE.PLAY);
+      if (hit.id === 'stop')  setTransportMode(MODE.STOP);
+      if (hit.id === 'ff')    setTransportMode(MODE.FF);
+      if (hit.id === 'rew')   setTransportMode(MODE.REW);
+      if (hit.id === 'eject') setTransportMode(MODE.EJECT);
+      if (hit.id === 'door')  setTransportMode(MODE.STOP);
+    }
+  }
+});
+
+canvas.addEventListener('pointercancel', () => {
+  cam.dragging = false;
+  cam.knobDragging = false;
+  canvas.className = '';
+});
+
+canvas.addEventListener('wheel', (e) => {
+  e.preventDefault();
+  cam.targetDist = clamp(cam.targetDist + e.deltaY * 0.0032, 3.0, 8.2);
+  cam.idleTime = 0;
+}, { passive: false });
+
+window.addEventListener('keydown', (e) => {
+  if (e.repeat) return;
+  if (e.code === 'Space') {
+    e.preventDefault();
+    setTransportMode(state.mode === MODE.PLAY ? MODE.STOP : MODE.PLAY);
+  } else if (e.key === 'e' || e.key === 'E') {
+    setTransportMode(MODE.EJECT);
+  } else if (e.code === 'ArrowRight') {
+    setTransportMode(state.mode === MODE.FF ? MODE.STOP : MODE.FF);
+  } else if (e.code === 'ArrowLeft') {
+    setTransportMode(state.mode === MODE.REW ? MODE.STOP : MODE.REW);
+  }
+});
+
+// ============================================================================
+// Scene Draw Helpers
+// ============================================================================
+const tmpMat = M4.create();
+const normMat3 = new Float32Array(9);
+
+// Material presets (clear separation: matte plastic, brushed metal, translucent door, magnetic tape)
+const MAT = {
+  creamPlastic:  { color: [0.80, 0.77, 0.71], metallic: 0.0,  rough: 0.48, alpha: 1.0, type: 0 },
+  orangePlastic: { color: [0.81, 0.14, 0.015],metallic: 0.0,  rough: 0.36, alpha: 1.0, type: 0 },
+  warmGreyBtn:   { color: [0.68, 0.65, 0.60], metallic: 0.0,  rough: 0.45, alpha: 1.0, type: 0 },
+  darkGreyBtn:   { color: [0.11, 0.115,0.125],metallic: 0.0,  rough: 0.42, alpha: 1.0, type: 0 },
+  brushedMetal:  { color: [0.78, 0.80, 0.84], metallic: 0.94, rough: 0.24, alpha: 1.0, type: 1 },
+  chromeMetal:   { color: [0.88, 0.90, 0.93], metallic: 0.98, rough: 0.11, alpha: 1.0, type: 1 },
+  darkAnodized:  { color: [0.06, 0.065,0.07], metallic: 0.35, rough: 0.38, alpha: 1.0, type: 1 },
+  bayInterior:   { color: [0.045,0.047,0.05], metallic: 0.05, rough: 0.64, alpha: 1.0, type: 4 },
+  cassetteBody:  { color: [0.075,0.078,0.085],metallic: 0.04, rough: 0.44, alpha: 1.0, type: 4 },
+  reelIvory:     { color: [0.88, 0.86, 0.81], metallic: 0.0,  rough: 0.34, alpha: 1.0, type: 0 },
+  magneticTape:  { color: [0.085,0.046,0.032],metallic: 0.18, rough: 0.28, alpha: 1.0, type: 3 },
+  rubberBlack:   { color: [0.03, 0.03, 0.033],metallic: 0.0,  rough: 0.78, alpha: 1.0, type: 4 },
+  doorAcrylic:   { color: [0.68, 0.74, 0.79], metallic: 0.0,  rough: 0.05, alpha: 0.16,type: 2 }
+};
+
+function drawPBR(mesh, modelMat, mat, opts = {}) {
+  const u = pbrProg.u;
+  gl.uniformMatrix4fv(u.u_model, false, modelMat);
+  M4.normalMatrix3(normMat3, modelMat);
+  gl.uniformMatrix3fv(u.u_normalMat, false, normMat3);
+
+  gl.uniform3fv(u.u_baseColor, mat.color);
+  gl.uniform1f(u.u_metallic, mat.metallic);
+  gl.uniform1f(u.u_roughness, mat.rough);
+  gl.uniform1f(u.u_alpha, mat.alpha);
+  gl.uniform1i(u.u_matType, mat.type);
+  gl.uniform1f(u.u_hoverGlow, opts.hover ? 1.0 : 0.0);
+  gl.uniform1f(u.u_anisoRadial, opts.anisoRadial ? 1.0 : 0.0);
+
+  if (opts.tapeRoll) {
+    gl.uniform1f(u.u_isTapeRoll, 1.0);
+    gl.uniform1f(u.u_tapeInnerR, opts.innerR);
+    gl.uniform1f(u.u_tapeOuterR, opts.outerR);
+  } else {
+    gl.uniform1f(u.u_isTapeRoll, 0.0);
+  }
+
+  if (opts.tex) {
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, opts.tex);
+    gl.uniform1i(u.u_tex, 0);
+    gl.uniform1i(u.u_useTex, opts.texMode || 1);
+  } else {
+    gl.uniform1i(u.u_useTex, 0);
+  }
+
+  gl.bindVertexArray(mesh.vao);
+  gl.drawElements(gl.TRIANGLES, mesh.count, mesh.type, 0);
+}
+
+// ============================================================================
+// Resize & DPR Management
+// ============================================================================
+let viewW = 1, viewH = 1;
+function handleResize() {
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  viewW = Math.max(1, Math.floor(window.innerWidth * dpr));
+  viewH = Math.max(1, Math.floor(window.innerHeight * dpr));
+  if (canvas.width !== viewW || canvas.height !== viewH) {
+    canvas.width = viewW;
+    canvas.height = viewH;
+  }
+  gl.viewport(0, 0, viewW, viewH);
+}
+window.addEventListener('resize', handleResize);
+handleResize();
+
+// ============================================================================
+// Main Simulation & Render Loop (60fps)
+// ============================================================================
+let lastTime = performance.now();
+const idMat = M4.create();
+const doorBaseMat = M4.create();
+const cassBaseMat = M4.create();
+
+// Shared spring-damper step
+function stepSpring(val, vel, target, stiffness, damping, dt) {
+  const force = (target - val) * stiffness - vel * damping;
+  vel += force * dt;
+  val += vel * dt;
+  return [val, vel];
+}
+
+function updatePhysics(dt, elapsedSec) {
+  // 1. Camera inertia, damping, zoom smoothing & gentle return-to-default
+  if (!cam.dragging && !cam.knobDragging) {
+    cam.yaw += cam.velYaw;
+    cam.pitch = clamp(cam.pitch + cam.velPitch, -1.15, 1.25);
+    const decay = Math.exp(-dt * 6.5);
+    cam.velYaw *= decay;
+    cam.velPitch *= decay;
+
+    cam.idleTime += dt;
+    // After 1.1s of release, slowly and gracefully drift back to the default hero angle
+    if (cam.idleTime > 1.1) {
+      const returnRate = 1.0 - Math.exp(-dt * 0.85);
+      // Shortest angular distance for yaw
+      let dyaw = ((cam.defaultYaw - cam.yaw + Math.PI) % (Math.PI * 2)) - Math.PI;
+      if (dyaw < -Math.PI) dyaw += Math.PI * 2;
+      cam.yaw += dyaw * returnRate;
+      cam.pitch += (cam.defaultPitch - cam.pitch) * returnRate;
+    }
+  }
+  cam.dist += (cam.targetDist - cam.dist) * (1.0 - Math.exp(-dt * 9.0));
+
+  // 2. Tape dynamics: area-conserving spool radii & inverse-radius angular speed!
+  const rMin = 0.145;
+  const rMax = 0.282;
+  const rL = Math.sqrt(rMin * rMin + (1.0 - state.tapePos) * (rMax * rMax - rMin * rMin));
+  const rR = Math.sqrt(rMin * rMin + state.tapePos * (rMax * rMax - rMin * rMin));
+
+  let linearSpeed = 0.0;
+  if (state.mode === MODE.PLAY) {
+    linearSpeed = 0.42;  // steady playback
+    state.tapePos += dt / 120.0; // full tape side ~120s (visibly thickens/thins!)
+    if (state.tapePos >= 0.995) {
+      state.tapePos = 0.995;
+      setTransportMode(MODE.STOP); // Auto-stop at tape end!
+    }
+  } else if (state.mode === MODE.FF) {
+    linearSpeed = 4.6;   // fast forward ~11x speed
+    state.tapePos += dt / 8.5;
+    if (state.tapePos >= 0.995) {
+      state.tapePos = 0.995;
+      setTransportMode(MODE.STOP);
+    }
+  } else if (state.mode === MODE.REW) {
+    linearSpeed = -4.6;  // rewind ~11x speed
+    state.tapePos -= dt / 8.5;
+    if (state.tapePos <= 0.005) {
+      state.tapePos = 0.005;
+      setTransportMode(MODE.STOP);
+    }
+  }
+
+  // Exact angular velocity omega = v / r (thinner spool visibly spins faster!)
+  state.reelAngleL -= (linearSpeed / rL) * dt;
+  state.reelAngleR -= (linearSpeed / rR) * dt;
+  state.playTime = state.tapePos * 120.0;
+
+  // 3. Spring-damped cassette door & lifting cassette carriage
+  [state.doorAngle, state.doorVel] = stepSpring(state.doorAngle, state.doorVel, state.doorTarget, 115.0, 11.5, dt);
+  state.doorAngle = Math.max(0.0, state.doorAngle);
+
+  const liftTarget = state.doorTarget > 0.1 ? clamp((state.doorAngle - 0.12) / 0.62, 0.0, 1.0) : 0.0;
+  [state.cassetteLift, state.cassetteLiftVel] = stepSpring(state.cassetteLift, state.cassetteLiftVel, liftTarget, 95.0, 12.0, dt);
+  state.cassetteLift = Math.max(0.0, state.cassetteLift);
+
+  // If user pressed Play/FF/REW while ejected, engage transport once door closes
+  if (state.pendingMode !== null && state.doorAngle < 0.04) {
+    const pm = state.pendingMode;
+    state.pendingMode = null;
+    setTransportMode(pm);
+  }
+
+  // 4. Button press-down spring animation
+  for (const key in state.buttons) {
+    const b = state.buttons[key];
+    if (b.pulse > 0) b.pulse = Math.max(0, b.pulse - dt);
+    const tgt = b.pulse > 0 ? 1.0 : b.target;
+    [b.pos, b.vel] = stepSpring(b.pos, b.vel, tgt, 260.0, 22.0, dt);
+  }
+
+  // 5. Smooth volume dial & HUD flash
+  state.volumeSmooth += (state.volume - state.volumeSmooth) * (1.0 - Math.exp(-dt * 18.0));
+  if (state.volFlash > 0 && !cam.knobDragging) {
+    state.volFlash = Math.max(0, state.volFlash - dt);
+  }
+
+  // 6. Web Audio music scheduler & live level meter
+  const trackNum = state.tapePos < 0.34 ? 1 : (state.tapePos < 0.67 ? 2 : 3);
+  audio.scheduleMusic(trackNum);
+
+  const rawLvl = audio.getAudioLevel(dt);
+  const attack = rawLvl > state.meterLevel ? 22.0 : 9.0;
+  state.meterLevel += (rawLvl - state.meterLevel) * (1.0 - Math.exp(-dt * attack));
+  if (state.meterLevel >= state.meterPeak) {
+    state.meterPeak = state.meterLevel;
+    state.meterPeakHold = 0.45;
+  } else {
+    if (state.meterPeakHold > 0) state.meterPeakHold -= dt;
+    else state.meterPeak = Math.max(0, state.meterPeak - dt * 0.65);
+  }
+
+  return { rL, rR, trackNum };
+}
+
+function render(now) {
+  const dt = Math.min(0.05, (now - lastTime) * 0.001);
+  lastTime = now;
+  const elapsedSec = now * 0.001;
+
+  const { rL, rR, trackNum } = updatePhysics(dt, elapsedSec);
+
+  // Camera Matrices
+  const eyeX = Math.sin(cam.yaw) * Math.cos(cam.pitch) * cam.dist;
+  const eyeY = Math.sin(cam.pitch) * cam.dist + 0.02;
+  const eyeZ = Math.cos(cam.yaw) * Math.cos(cam.pitch) * cam.dist;
+  camPosArr[0] = eyeX; camPosArr[1] = eyeY; camPosArr[2] = eyeZ;
+
+  M4.perspective(projMat, 36 * Math.PI / 180, viewW / viewH, 0.1, 40.0);
+  M4.lookAt(viewMat, camPosArr, [0.04, -0.02, 0.0], [0, 1, 0]);
+  M4.multiply(viewProjMat, projMat, viewMat);
+  M4.invert(invViewProjMat, viewProjMat);
+
+  gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+
+  // --- PASS 1: Light Design-Draft Backdrop (No Depth Write) ---
+  gl.disable(gl.DEPTH_TEST);
+  gl.disable(gl.BLEND);
+  gl.useProgram(bgProg.prog);
+  gl.uniform2f(bgProg.u.u_res, viewW, viewH);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+  // --- PASS 2: 3D Ground Plane Contact Shadow & Perspective Grid ---
+  gl.enable(gl.DEPTH_TEST);
+  gl.depthMask(false);
+  gl.enable(gl.BLEND);
+  gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+  gl.useProgram(groundProg.prog);
+  gl.uniformMatrix4fv(groundProg.u.u_viewProj, false, viewProjMat);
+  gl.uniform1f(groundProg.u.u_doorOpen, clamp(state.doorAngle / 0.78, 0.0, 1.0));
+  gl.bindVertexArray(meshes.ground.vao);
+  gl.drawElements(gl.TRIANGLES, meshes.ground.count, meshes.ground.type, 0);
+
+  // --- PASS 3: Opaque 3D Walkman Geometry (PBR) ---
+  gl.depthMask(true);
+  gl.disable(gl.BLEND);
+  gl.enable(gl.CULL_FACE);
+  gl.cullFace(gl.BACK);
+
+  gl.useProgram(pbrProg.prog);
+  gl.uniformMatrix4fv(pbrProg.u.u_viewProj, false, viewProjMat);
+  gl.uniform3fv(pbrProg.u.u_camPos, camPosArr);
+
+  // 3a. Main Matte Cream Plastic Chassis with Silkscreen Labels
+  drawPBR(meshes.chassis, idMat, MAT.creamPlastic, { tex: silkscreenTex, texMode: 1 });
+
+  // 3b. Internal Cassette Bay Mechanics (visible through door & when ejected)
+  const bayX = -0.04;
+  M4.identity(tmpMat); M4.translate(tmpMat, tmpMat, bayX, -0.37, 0.015);
+  drawPBR(meshes.bayBackplate, tmpMat, MAT.bayInterior);
+
+  M4.identity(tmpMat); M4.translate(tmpMat, tmpMat, bayX, -0.72, 0.042);
+  drawPBR(meshes.mechPlate, tmpMat, MAT.brushedMetal);
+
+  // Magnetic read/erase head + pinch roller + chrome capstan
+  M4.identity(tmpMat); M4.translate(tmpMat, tmpMat, bayX, -0.82, 0.09);
+  drawPBR(meshes.headBlock, tmpMat, MAT.chromeMetal);
+
+  M4.identity(tmpMat); M4.translate(tmpMat, tmpMat, bayX + 0.34, -0.82, 0.085);
+  drawPBR(meshes.pinchRoller, tmpMat, MAT.rubberBlack);
+
+  M4.identity(tmpMat); M4.translate(tmpMat, tmpMat, bayX + 0.24, -0.82, 0.11);
+  drawPBR(meshes.capstan, tmpMat, MAT.chromeMetal);
+
+  // Left & Right motorized metal spindles inside bay
+  for (let s = 0; s < 2; s++) {
+    const sx = bayX + (s === 0 ? -0.34 : 0.34);
+    const ang = s === 0 ? state.reelAngleL : state.reelAngleR;
+    M4.identity(tmpMat); M4.translate(tmpMat, tmpMat, sx, -0.35, 0.072);
+    drawPBR(meshes.spindleBase, tmpMat, MAT.darkAnodized);
+
+    for (let f = 0; f < 3; f++) {
+      M4.identity(tmpMat);
+      M4.translate(tmpMat, tmpMat, sx, -0.35, 0.105);
+      M4.rotateZ(tmpMat, tmpMat, ang + (f * Math.PI * 2) / 3);
+      drawPBR(meshes.spindleFin, tmpMat, MAT.chromeMetal);
+    }
+  }
+
+  // 3c. Recessed Dot-Matrix Screen Bezel
+  M4.identity(tmpMat); M4.translate(tmpMat, tmpMat, bayX, 0.57, 0.312);
+  drawPBR(meshes.screenBezel, tmpMat, MAT.darkAnodized);
+
+  // 3d. Side Physical Buttons (Right Edge +X)
+  M4.identity(tmpMat); M4.translate(tmpMat, tmpMat, 1.072, 0.08, 0.0);
+  drawPBR(meshes.btnSlotBezel, tmpMat, MAT.bayInterior);
+
+  const btnDefs = [
+    { key: 'play',  mesh: meshes.btnPlay,  y:  0.72, mat: MAT.orangePlastic },
+    { key: 'stop',  mesh: meshes.btnStop,  y:  0.38, mat: MAT.warmGreyBtn },
+    { key: 'ff',    mesh: meshes.btnSmall, y:  0.08, mat: MAT.warmGreyBtn },
+    { key: 'rew',   mesh: meshes.btnSmall, y: -0.20, mat: MAT.warmGreyBtn },
+    { key: 'eject', mesh: meshes.btnEject, y: -0.58, mat: MAT.darkGreyBtn }
+  ];
+  for (const bd of btnDefs) {
+    const travel = state.buttons[bd.key].pos * 0.064;
+    M4.identity(tmpMat);
+    M4.translate(tmpMat, tmpMat, 1.115 - travel, bd.y, 0.0);
+    drawPBR(bd.mesh, tmpMat, bd.mat, { hover: state.hoverId === bd.key });
+  }
+
+  // 3e. Top Brushed Aluminum Volume Knob & Headphone Jack
+  const knobAng = lerp(Math.PI * 0.75, -Math.PI * 0.75, state.volumeSmooth);
+  M4.identity(tmpMat); M4.translate(tmpMat, tmpMat, 0.52, 1.262, 0.0);
+  drawPBR(meshes.knobWell, tmpMat, MAT.darkAnodized);
+
+  M4.identity(tmpMat);
+  M4.translate(tmpMat, tmpMat, 0.52, 1.258, 0.0);
+  M4.rotateY(tmpMat, tmpMat, knobAng);
+  drawPBR(meshes.volumeKnob, tmpMat, MAT.brushedMetal, {
+    hover: state.hoverId === 'volume' || cam.knobDragging,
+    anisoRadial: true
+  });
+
+  // Orange index marker bar inlaid on volume knob top
+  M4.translate(tmpMat, tmpMat, 0.0, 0.166, 0.078);
+  drawPBR(meshes.knobMarker, tmpMat, MAT.orangePlastic);
+
+  // 3.5mm Metal Headphone Jack on top-left
+  M4.identity(tmpMat); M4.translate(tmpMat, tmpMat, -0.62, 1.262, 0.0);
+  drawPBR(meshes.jackCollar, tmpMat, MAT.chromeMetal);
+  M4.identity(tmpMat); M4.translate(tmpMat, tmpMat, -0.62, 1.267, 0.0);
+  drawPBR(meshes.jackHole, tmpMat, MAT.rubberBlack);
+
+  // Rear precision metal screws (rewarding 360° orbit inspection)
+  const screwCoords = [[-0.86, 1.04], [0.86, 1.04], [-0.86, -1.04], [0.86, -1.04]];
+  for (const [sx, sy] of screwCoords) {
+    M4.identity(tmpMat); M4.translate(tmpMat, tmpMat, sx, sy, -0.320);
+    drawPBR(meshes.screwHead, tmpMat, MAT.brushedMetal);
+  }
+
+  // 3f. Cassette Tape Assembly (pivots & lifts gracefully on EJECT!)
+  // Door hinge at (bayX, -0.94, 0.315)
+  M4.identity(doorBaseMat);
+  M4.translate(doorBaseMat, doorBaseMat, bayX, -0.94, 0.315);
+  M4.rotateX(doorBaseMat, doorBaseMat, state.doorAngle);
+
+  // Cassette cradle rides inside door & slides upward as door opens!
+  M4.copy(cassBaseMat, doorBaseMat);
+  M4.translate(cassBaseMat, cassBaseMat, 0.0, 0.57 + state.cassetteLift * 0.32, -0.118);
+
+  // Cassette outer shell + bottom head bridge + retro striped paper label
+  drawPBR(meshes.cassetteShell, cassBaseMat, MAT.cassetteBody);
+
+  M4.copy(tmpMat, cassBaseMat);
+  M4.translate(tmpMat, tmpMat, 0.0, -0.38, 0.012);
+  drawPBR(meshes.cassetteBridge, tmpMat, MAT.cassetteBody);
+
+  M4.copy(tmpMat, cassBaseMat);
+  M4.translate(tmpMat, tmpMat, 0.0, 0.365, 0.075);
+  drawPBR(meshes.cassetteLabel, tmpMat, MAT.creamPlastic, { tex: cassetteLabelTex, texMode: 2 });
+
+  // Guide rollers & exposed magnetic tape ribbon across bottom
+  for (const gx of [-0.53, 0.53]) {
+    M4.copy(tmpMat, cassBaseMat);
+    M4.translate(tmpMat, tmpMat, gx, -0.39, 0.0);
+    drawPBR(meshes.guideRoller, tmpMat, MAT.reelIvory);
+  }
+  M4.copy(tmpMat, cassBaseMat);
+  M4.translate(tmpMat, tmpMat, 0.0, -0.455, 0.0);
+  drawPBR(meshes.tapeRibbon, tmpMat, MAT.magneticTape);
+
+  // Left & Right Dynamic Magnetic Tape Rolls (thickness changes asymmetrically!)
+  M4.copy(tmpMat, cassBaseMat);
+  M4.translate(tmpMat, tmpMat, -0.34, 0.02, 0.0);
+  M4.rotateZ(tmpMat, tmpMat, state.reelAngleL);
+  drawPBR(meshes.tapeRoll, tmpMat, MAT.magneticTape, { tapeRoll: true, innerR: 0.126, outerR: rL * 0.96 });
+
+  M4.copy(tmpMat, cassBaseMat);
+  M4.translate(tmpMat, tmpMat,  0.34, 0.02, 0.0);
+  M4.rotateZ(tmpMat, tmpMat, state.reelAngleR);
+  drawPBR(meshes.tapeRoll, tmpMat, MAT.magneticTape, { tapeRoll: true, innerR: 0.126, outerR: rR * 0.96 });
+
+  // Left & Right White Toothed Reel Hubs (卷轴 & 6 齿孔 rotating at inverse-radius speeds!)
+  M4.copy(tmpMat, cassBaseMat);
+  M4.translate(tmpMat, tmpMat, -0.34, 0.02, 0.004);
+  M4.rotateZ(tmpMat, tmpMat, state.reelAngleL);
+  drawPBR(meshes.reelHub, tmpMat, MAT.reelIvory);
+
+  M4.copy(tmpMat, cassBaseMat);
+  M4.translate(tmpMat, tmpMat,  0.34, 0.02, 0.004);
+  M4.rotateZ(tmpMat, tmpMat, state.reelAngleR);
+  drawPBR(meshes.reelHub, tmpMat, MAT.reelIvory);
+
+  // Opaque Brushed Metal Top Trim Strip on the Hinged Cassette Door
+  M4.copy(tmpMat, doorBaseMat);
+  M4.translate(tmpMat, tmpMat, 0.0, 1.105, 0.004);
+  drawPBR(meshes.doorTopTrim, tmpMat, MAT.brushedMetal, { hover: state.hoverId === 'door' });
+
+  M4.copy(tmpMat, doorBaseMat);
+  M4.translate(tmpMat, tmpMat, 0.0, 1.105, 0.014);
+  drawPBR(meshes.doorLatchLip, tmpMat, MAT.darkAnodized);
+
+  // --- PASS 4: SDF Monochrome Dot-Matrix Display ---
+  gl.useProgram(screenProg.prog);
+  M4.identity(tmpMat);
+  M4.translate(tmpMat, tmpMat, bayX, 0.57, 0.324);
+  M4.normalMatrix3(normMat3, tmpMat);
+  gl.uniformMatrix4fv(screenProg.u.u_model, false, tmpMat);
+  gl.uniformMatrix4fv(screenProg.u.u_viewProj, false, viewProjMat);
+  gl.uniformMatrix3fv(screenProg.u.u_normalMat, false, normMat3);
+  gl.uniform3fv(screenProg.u.u_camPos, camPosArr);
+  gl.uniform1f(screenProg.u.u_time, elapsedSec);
+  gl.uniform1f(screenProg.u.u_playTime, state.playTime);
+  gl.uniform1i(screenProg.u.u_track, trackNum);
+  gl.uniform1i(screenProg.u.u_mode, state.mode);
+  gl.uniform1f(screenProg.u.u_level, state.meterLevel);
+  gl.uniform1f(screenProg.u.u_peak, state.meterPeak);
+  gl.uniform1f(screenProg.u.u_vol, state.volumeSmooth);
+  gl.uniform1f(screenProg.u.u_volFlash, state.volFlash);
+  gl.bindVertexArray(meshes.screenQuad.vao);
+  gl.drawElements(gl.TRIANGLES, meshes.screenQuad.count, meshes.screenQuad.type, 0);
+
+  // --- PASS 5: Translucent Polycarbonate Cassette Door (Fresnel Studio Reflections) ---
+  gl.enable(gl.BLEND);
+  gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+  gl.depthMask(false);
+  gl.useProgram(pbrProg.prog);
+  gl.uniformMatrix4fv(pbrProg.u.u_viewProj, false, viewProjMat);
+  gl.uniform3fv(pbrProg.u.u_camPos, camPosArr);
+
+  M4.copy(tmpMat, doorBaseMat);
+  M4.translate(tmpMat, tmpMat, 0.0, 0.56, 0.002);
+  // Render back faces then front faces for clean translucent acrylic depth feel
+  gl.cullFace(gl.FRONT);
+  drawPBR(meshes.doorWindow, tmpMat, MAT.doorAcrylic, { hover: state.hoverId === 'door' });
+  gl.cullFace(gl.BACK);
+  drawPBR(meshes.doorWindow, tmpMat, MAT.doorAcrylic, { hover: state.hoverId === 'door' });
+
+  gl.depthMask(true);
+  gl.disable(gl.BLEND);
+
+  requestAnimationFrame(render);
+}
+
+requestAnimationFrame(render);
+})();
+</script>
+</body>
+</html>
